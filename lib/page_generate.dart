@@ -20,6 +20,7 @@ class GeneratePage extends StatefulWidget {
 class _GeneratePageState extends State<GeneratePage> {
   String mode = 't2v';
   // 「動く画像」モード: 画像1枚を、その場で静かに動くループ風の映像にする（実体は i2v + 専用プロンプト）
+  bool loopEnd = false; // 終わりのコマも元の絵にそろえる（画像→動画・動く画像）
   String idleStyle = 'calm';
   static const Map<String, List<String>> idleStyles = {
     'calm': ['やさしい呼吸', 'gentle breathing motion in the chest and shoulders, slow natural blinking, very subtle head sway'],
@@ -246,6 +247,7 @@ class _GeneratePageState extends State<GeneratePage> {
           loraStrength: loraStrength, fast: s.fast,
           refmods: [for (final e in refSel.entries) {'name': e.key, 'strength': e.value}],
           imagesB64: b64, videoB64: vb64,
+          lastFrame: loopEnd && (mode == 'i2v' || mode == 'idle'),
         ));
       }
       final wasActive = s.queue.active;
@@ -314,6 +316,12 @@ class _GeneratePageState extends State<GeneratePage> {
         ])),
         Text((mode == 'i2v' || mode == 'idle') ? '最初のフレームになる画像を1枚（縦横比が違う場合は、人物をゆがめず中央で自動的に切り抜きます）' : '参照する画像を最大3枚（人物や物など）', style: const TextStyle(fontSize: 12, color: Colors.grey)),
       ],
+      if (mode == 'i2v' || mode == 'idle')
+        SwitchListTile(
+          dense: true, contentPadding: EdgeInsets.zero,
+          title: const Text('終わりも元の絵にそろえる（ループ向き・試験）', style: TextStyle(fontSize: 13)),
+          subtitle: const Text('最初と最後のコマを同じ絵に固定します。途中で絵が崩れにくく、くり返し再生のつなぎ目もきれいになります。うまく動かない場合はオフに戻してください', style: TextStyle(fontSize: 11)),
+          value: loopEnd, onChanged: (v) => setState(() => loopEnd = v)),
       if (mode == 'idle') ...[
         const SizedBox(height: 12),
         const Text('動かし方'),

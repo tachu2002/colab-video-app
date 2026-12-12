@@ -56,6 +56,7 @@ class GenJob {
   final int seconds, seed, estMin;
   final double loraStrength;
   final bool fast;
+  final bool lastFrame; // 終わりのコマも元の絵にそろえる（ループ向き・試験）
   final List<Map<String, dynamic>> refmods;
   final List<String> imagesB64;
   final String videoB64;
@@ -72,7 +73,7 @@ class GenJob {
     required this.ratio, required this.preset, required this.lora, required this.checkpoint,
     required this.profile, required this.enc, required this.seconds, required this.seed,
     required this.estMin, required this.loraStrength, required this.fast, required this.refmods,
-    required this.imagesB64, required this.videoB64,
+    required this.imagesB64, required this.videoB64, this.lastFrame = false,
   });
 
   String get title {
@@ -275,7 +276,7 @@ class JobQueue extends ChangeNotifier {
         mode: j.mode, promptEn: j.en.trim(), seconds: j.seconds.toDouble(), aspect: j.ratio,
         preset: j.preset, seed: j.seed, imagesB64: j.imagesB64, lora: j.lora, loraStrength: j.loraStrength,
         clientId: cid, checkpoint: j.checkpoint, profile: j.profile, fast: j.fast, enc: j.enc,
-        refmods: j.refmods, videoB64: j.videoB64,
+        refmods: j.refmods, videoB64: j.videoB64, lastFrame: j.lastFrame,
       );
 
       VideoRef? ref;
