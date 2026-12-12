@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SD Mobile</title>
+<meta name="theme-color" content="#0f0e17">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+:root{--bg:#0f0e17;--card:#1a1926;--line:#2a2840;--txt:#ecebf5;--mut:#8f8ca8;--acc:#8b7cff;--acc2:#3ddbc2;--err:#ff6b7a;--ok:#3ddbc2}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;font-size:15px}
+button,input,select,textarea{font:inherit;color:inherit}
+header{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;padding:calc(env(safe-area-inset-top) + 10px) 16px 10px;background:rgba(15,14,23,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.02em}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--mut);transition:background .3s}
+.dot.ok{background:var(--ok);box-shadow:0 0 8px var(--ok)}.dot.ng{background:var(--err)}.dot.wait{background:#ffc857;animation:pulse 1s infinite}
+@keyframes pulse{50%{opacity:.35}}
+.icon{background:none;border:0;font-size:22px;padding:6px 10px;border-radius:10px}
+.icon:active{background:var(--card)}
+main{padding:12px 14px calc(150px + env(safe-area-inset-bottom));max-width:720px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:12px}
+label.l{display:block;font-size:12px;color:var(--mut);margin:0 0 6px}
+textarea,input[type=text],input[type=number],input[type=url],select{width:100%;background:#12111b;border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:16px;outline:none}
+textarea{resize:vertical;min-height:44px}
+textarea:focus,input:focus,select:focus{border-color:var(--acc)}
+.gap{height:12px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.chip{border:1px solid var(--line);background:#12111b;border-radius:999px;padding:8px 14px;font-size:13px;transition:transform .12s,background .2s}
+.chip:active{transform:scale(.94)}.chip.on{background:var(--acc);border-color:var(--acc);color:#10101a;font-weight:700}
+.row{display:flex;align-items:center;gap:10px;margin:10px 0}
+.row .name{width:84px;font-size:13px;color:var(--mut);flex:none}
+.row input[type=range]{flex:1;accent-color:var(--acc)}
+.row .val{width:46px;text-align:right;font-variant-numeric:tabular-nums}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.seedrow{display:flex;gap:8px}
+.seedrow button{flex:none;width:48px;border-radius:12px;border:1px solid var(--line);background:#12111b;font-size:18px}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.item{position:relative;border-radius:14px;overflow:hidden;background:var(--card);border:1px solid var(--line);animation:pop .35s ease both}
+@keyframes pop{from{opacity:0;transform:scale(.94)}to{opacity:1;transform:none}}
+.item img{display:block;width:100%;height:auto}
+.item .seed{position:absolute;left:8px;bottom:8px;background:rgba(0,0,0,.6);border-radius:8px;padding:2px 8px;font-size:11px}
+.sk{border-radius:14px;background:linear-gradient(100deg,#1a1926 30%,#2b2942 50%,#1a1926 70%);background-size:200% 100%;animation:shimmer 1.3s linear infinite;border:1px solid var(--line)}
+@keyframes shimmer{to{background-position:-200% 0}}
+.empty{text-align:center;color:var(--mut);padding:36px 12px;font-size:13px;line-height:1.7}
+.bar{position:fixed;left:0;right:0;bottom:0;z-index:30;padding:10px 14px calc(10px + env(safe-area-inset-bottom));background:rgba(15,14,23,.95);backdrop-filter:blur(8px);border-top:1px solid var(--line)}
+.bar .in{max-width:720px;margin:0 auto}
+.prog{height:6px;border-radius:99px;background:var(--line);overflow:hidden;margin-bottom:8px;opacity:0;transition:opacity .25s}
+.prog.on{opacity:1}.prog i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2));transition:width .4s}
+.ptxt{font-size:12px;color:var(--mut);height:16px;margin-bottom:6px}
+.btns{display:flex;gap:10px}
+.go{flex:1;height:52px;border:0;border-radius:14px;font-weight:700;font-size:16px;color:#10101a;background:linear-gradient(90deg,var(--acc),var(--acc2));transition:transform .12s,opacity .2s}
+.go:active{transform:scale(.97)}.go:disabled{opacity:.5}
+.stop{width:96px;height:52px;border-radius:14px;border:1px solid var(--err);background:none;color:var(--err);font-weight:700;display:none}
+.stop.on{display:block}
+.sheet{position:fixed;inset:0;z-index:50;pointer-events:none}
+.sheet .bg{position:absolute;inset:0;background:rgba(0,0,0,.55);opacity:0;transition:opacity .25s}
+.sheet .pn{position:absolute;left:0;right:0;bottom:0;max-height:88vh;overflow:auto;background:var(--card);border-radius:20px 20px 0 0;padding:18px 16px calc(24px + env(safe-area-inset-bottom));transform:translateY(100%);transition:transform .3s cubic-bezier(.2,.8,.2,1)}
+.sheet.on{pointer-events:auto}.sheet.on .bg{opacity:1}.sheet.on .pn{transform:none}
+.sheet h2{margin:0 0 14px;font-size:17px}
+.btn{height:46px;border-radius:12px;border:1px solid var(--line);background:#12111b;padding:0 16px;font-weight:600}
+.btn.pri{background:var(--acc);border-color:var(--acc);color:#10101a}
+.btn:active{transform:scale(.97)}
+.help{font-size:12px;color:var(--mut);line-height:1.7;margin-top:12px}
+.help code{background:#12111b;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:var(--acc2);word-break:break-all}
+.sw{display:flex;align-items:center;justify-content:space-between;margin-top:14px}
+#lb{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.94);display:none;flex-direction:column;opacity:0;transition:opacity .2s}
+#lb.on{display:flex;opacity:1}
+#lb .imgwrap{flex:1;display:flex;align-items:center;justify-content:center;padding:calc(env(safe-area-inset-top) + 10px) 10px 10px;min-height:0}
+#lb img{max-width:100%;max-height:100%;object-fit:contain;border-radius:8px}
+#lb .acts{display:flex;gap:8px;padding:10px 12px calc(12px + env(safe-area-inset-bottom))}
+#lb .acts .btn{flex:1;padding:0 6px;font-size:14px}
+#toasts{position:fixed;left:0;right:0;top:calc(env(safe-area-inset-top) + 64px);z-index:90;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none}
+.toast{max-width:88vw;background:#26243a;border:1px solid var(--line);border-left:4px solid var(--ok);border-radius:12px;padding:10px 14px;font-size:13px;line-height:1.5;box-shadow:0 8px 24px rgba(0,0,0,.4);animation:tin .3s ease both;transition:opacity .3s,transform .3s}
+.toast.err{border-left-color:var(--err)}.toast.out{opacity:0;transform:translateY(-8px)}
+@keyframes tin{from{opacity:0;transform:translateY(-12px)}to{opacity:1;transform:none}}
+.shake{animation:shake .4s}
+@keyframes shake{20%{transform:translateX(-8px)}40%{transform:translateX(8px)}60%{transform:translateX(-5px)}80%{transform:translateX(5px)}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot" id="dot"></span>SD Mobile</div>
+  <button class="icon" id="btnSet" aria-label="接続設定">⚙️</button>
+</header>
+
+<main>
+  <section class="card">
+    <label class="l" for="prompt">プロンプト</label>
+    <textarea id="prompt" rows="4" placeholder="例: masterpiece, best quality, 1girl, blue sky"></textarea>
+    <div class="gap"></div>
+    <label class="l" for="neg">ネガティブプロンプト</label>
+    <textarea id="neg" rows="2" placeholder="例: lowres, bad anatomy, blurry"></textarea>
+  </section>
+
+  <section class="card">
+    <div class="chips" id="sizeChips">
+      <button class="chip" data-w="512" data-h="512">512×512</button>
+      <button class="chip" data-w="512" data-h="768">512×768 縦</button>
+      <button class="chip" data-w="768" data-h="512">768×512 横</button>
+      <button class="chip" data-w="768" data-h="768">768×768</button>
+    </div>
+    <div class="row"><span class="name">幅</span><input type="range" id="width" min="256" max="1024" step="64" value="512"><span class="val" id="o_width"></span></div>
+    <div class="row"><span class="name">高さ</span><input type="range" id="height" min="256" max="1024" step="64" value="512"><span class="val" id="o_height"></span></div>
+    <div class="row"><span class="name">ステップ</span><input type="range" id="steps" min="5" max="60" step="1" value="25"><span class="val" id="o_steps"></span></div>
+    <div class="row"><span class="name">CFG</span><input type="range" id="cfg" min="1" max="20" step="0.5" value="7"><span class="val" id="o_cfg"></span></div>
+    <div class="row"><span class="name">枚数</span><input type="range" id="count" min="1" max="8" step="1" value="1"><span class="val" id="o_count"></span></div>
+    <div class="two">
+      <div><label class="l" for="sampler">サンプラー</label><select id="sampler"><option>Euler a</option><option>Euler</option><option>DPM++ 2M Karras</option><option>DPM++ SDE Karras</option><option>DDIM</option></select></div>
+      <div><label class="l" for="seed">シード（-1で毎回ランダム）</label><div class="seedrow"><input type="number" id="seed" value="-1" inputmode="numeric"><button id="rnd" aria-label="ランダム">🎲</button></div></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="grid" id="grid"></div>
+    <div class="empty" id="empty">まだ画像がありません。<br>右上の ⚙️ でColabの接続URLを設定して、<br>下の「生成」を押してください。</div>
+  </section>
+</main>
+
+<div class="bar">
+  <div class="in">
+    <div class="prog" id="prog"><i id="progBar"></i></div>
+    <div class="ptxt" id="ptxt"></div>
+    <div class="btns">
+      <button class="go" id="go">生成</button>
+      <button class="stop" id="stop">中止</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheet" id="sheet">
+  <div class="bg" id="sheetBg"></div>
+  <div class="pn">
+    <h2>Colab接続</h2>
+    <label class="l" for="baseUrl">Colabの公開URL</label>
+    <input type="url" id="baseUrl" placeholder="https://xxxx.gradio.live" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <div class="gap"></div>
+    <div style="display:flex;gap:10px"><button class="btn pri" id="conn" style="flex:1">接続して確認</button><button class="btn" id="closeSet">閉じる</button></div>
+    <div class="gap"></div>
+    <label class="l" for="model">モデル（接続後に選べます）</label>
+    <select id="model" disabled><option>未接続</option></select>
+    <div class="sw"><span>生成中に画面を消さない</span><input type="checkbox" id="wake" checked style="width:22px;height:22px;accent-color:var(--acc)"></div>
+    <div class="help">
+      Colab側のA1111は、起動オプションに次の2つを入れてください。<br>
+      <code>--api</code> <code>--cors-allow-origins=*</code><br>
+      公開URLは <code>--share</code> で出る gradio.live のURL、またはcloudflaredのURLが使えます。Colabを再起動するとURLが変わるので、そのたびにここへ貼り直します。
+    </div>
+  </div>
+</div>
+
+<div id="lb">
+  <div class="imgwrap"><img id="lbImg" alt=""></div>
+  <div class="acts"><button class="btn pri" id="lbSave">保存</button><button class="btn" id="lbShare">共有</button><button class="btn" id="lbSeed">このシード</button><button class="btn" id="lbClose">閉じる</button></div>
+</div>
+<div id="toasts"></div>
+
+<script>
+const $=s=>document.querySelector(s);
+const S={get(k,d){try{const v=localStorage.getItem('sdm.'+k);return v===null?d:JSON.parse(v)}catch(e){return d}},set(k,v){try{localStorage.setItem('sdm.'+k,JSON.stringify(v))}catch(e){}}};
+let base=S.get('base',''), items=[], ctrl=null, timer=null, wakeLock=null, cur=null, busy=false;
+const F=['prompt','neg','steps','cfg','width','height','sampler','seed','count'];
+
+function toast(m,t){const e=document.createElement('div');e.className='toast'+(t==='err'?' err':'');e.textContent=m;$('#toasts').appendChild(e);setTimeout(()=>{e.classList.add('out');setTimeout(()=>e.remove(),320)},t==='err'?4200:2400)}
+function shake(el){el.classList.remove('shake');void el.offsetWidth;el.classList.add('shake')}
+function setStatus(s){$('#dot').className='dot '+s}
+function normUrl(u){u=(u||'').trim();if(!u)return '';if(!/^https?:\/\//i.test(u))u='https://'+u;return u.replace(/\/+$/,'')}
+async function jget(url,ms){const c=new AbortController();const id=setTimeout(()=>c.abort(),ms||12000);try{const r=await fetch(url,{signal:c.signal});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json()}finally{clearTimeout(id)}}
+
+function syncOut(){['width','height','steps','cfg','count'].forEach(id=>$('#o_'+id).textContent=$('#'+id).value);
+  document.querySelectorAll('#sizeChips .chip').forEach(c=>c.classList.toggle('on',c.dataset.w===$('#width').value&&c.dataset.h===$('#height').value))}
+function loadForm(){F.forEach(id=>{const v=S.get('f_'+id,null);if(v!==null)$('#'+id).value=v});syncOut()}
+function saveForm(){F.forEach(id=>S.set('f_'+id,$('#'+id).value))}
+
+function openSheet(){$('#sheet').classList.add('on')}
+function closeSheet(){$('#sheet').classList.remove('on')}
+
+async function connect(){
+  const u=normUrl($('#baseUrl').value);
+  if(!u){shake($('#baseUrl'));toast('URLを入力してください','err');return false}
+  setStatus('wait');$('#conn').disabled=true;
+  try{
+    const [models,samplers,opts]=await Promise.all([jget(u+'/sdapi/v1/sd-models'),jget(u+'/sdapi/v1/samplers'),jget(u+'/sdapi/v1/options')]);
+    base=u;S.set('base',u);$('#baseUrl').value=u;
+    const ms=$('#model');ms.innerHTML='';models.forEach(m=>{const o=document.createElement('option');o.value=m.title;o.textContent=m.model_name||m.title;ms.appendChild(o)});
+    if(opts&&opts.sd_model_checkpoint)ms.value=opts.sd_model_checkpoint;ms.disabled=false;
+    const sp=$('#sampler'),keep=S.get('f_sampler',sp.value);sp.innerHTML='';samplers.forEach(s=>{const o=document.createElement('option');o.textContent=s.name;sp.appendChild(o)});
+    if([...sp.options].some(o=>o.value===keep))sp.value=keep;
+    setStatus('ok');toast('接続できました');return true;
+  }catch(e){
+    setStatus('ng');shake($('#baseUrl'));
+    toast('接続できません。Colabが起動中か、URLと起動オプション(--api --cors-allow-origins=*)を確認してください','err');return false;
+  }finally{$('#conn').disabled=false}
+}
+
+async function changeModel(){
+  const t=$('#model').value;toast('モデルを切り替え中…（少し時間がかかります）');
+  try{const r=await fetch(base+'/sdapi/v1/options',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sd_model_checkpoint:t})});if(!r.ok)throw 0;toast('モデルを切り替えました')}
+  catch(e){toast('モデルの切り替えに失敗しました','err')}
+}
+
+function skeletons(n){
+  const grid=$('#grid'),w=+$('#width').value,h=+$('#height').value,out=[];
+  for(let i=0;i<n;i++){const d=document.createElement('div');d.className='sk';d.style.aspectRatio=w+'/'+h;grid.prepend(d);out.push(d)}
+  $('#empty').style.display='none';return out;
+}
+function render(){
+  const grid=$('#grid');grid.querySelectorAll('.item').forEach(e=>e.remove());
+  items.forEach((it,i)=>{
+    const d=document.createElement('div');d.className='item';
+    const im=document.createElement('img');im.src='data:image/png;base64,'+it.b64;im.alt='生成画像';
+    const s=document.createElement('span');s.className='seed';s.textContent='seed '+it.seed;
+    d.append(im,s);d.addEventListener('click',()=>openLb(i));grid.appendChild(d);
+  });
+  $('#empty').style.display=(items.length||grid.querySelector('.sk'))?'none':'block';
+}
+
+async function keepAwake(on){
+  try{ if(on&&$('#wake').checked&&navigator.wakeLock){wakeLock=await navigator.wakeLock.request('screen')}
+       else if(wakeLock){await wakeLock.release();wakeLock=null} }catch(e){}
+}
+function setBusy(b){busy=b;$('#go').disabled=b;$('#stop').classList.toggle('on',b);$('#prog').classList.toggle('on',b);if(!b){$('#progBar').style.width='0';$('#ptxt').textContent=''}}
+
+async function poll(){
+  try{const p=await jget(base+'/sdapi/v1/progress?skip_current_image=true',6000);
+    const pct=Math.round((p.progress||0)*100);$('#progBar').style.width=pct+'%';
+    const st=p.state||{};$('#ptxt').textContent=st.sampling_steps?`生成中 ${pct}%（${st.sampling_step}/${st.sampling_steps}ステップ・${(st.job_no||0)+1}/${st.job_count||1}枚目）`:`生成中 ${pct}%`;
+  }catch(e){}
+}
+
+async function generate(){
+  if(busy)return;
+  if(!base){openSheet();shake($('#baseUrl'));toast('先にColabのURLを設定してください','err');return}
+  if(!$('#prompt').value.trim()){shake($('#prompt'));toast('プロンプトを入力してください','err');return}
+  saveForm();
+  const n=+$('#count').value;
+  const body={prompt:$('#prompt').value,negative_prompt:$('#neg').value,steps:+$('#steps').value,cfg_scale:+$('#cfg').value,
+    width:+$('#width').value,height:+$('#height').value,sampler_name:$('#sampler').value,seed:+$('#seed').value,
+    batch_size:1,n_iter:n,send_images:true,save_images:false,do_not_save_grid:true};
+  setBusy(true);$('#ptxt').textContent='生成を開始しています…';
+  const sk=skeletons(n);keepAwake(true);
+  ctrl=new AbortController();timer=setInterval(poll,1000);
+  try{
+    const r=await fetch(base+'/sdapi/v1/txt2img',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:ctrl.signal});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const j=await r.json();let info={};try{info=JSON.parse(j.info||'{}')}catch(e){}
+    const skip=info.index_of_first_image||0,seeds=info.all_seeds||[];
+    const imgs=(j.images||[]).slice(skip);
+    imgs.forEach((b,i)=>items.unshift({b64:b,seed:seeds[i]!==undefined?seeds[i]:'?'}));
+    items=items.slice(0,24);
+    setStatus('ok');toast(imgs.length+'枚できました');try{navigator.vibrate&&navigator.vibrate(60)}catch(e){}
+  }catch(e){
+    if(e.name==='AbortError'){toast('中止しました')}
+    else{setStatus('ng');toast('生成に失敗しました。Colabの接続が切れていないか確認してください（'+(e.message||e)+'）','err');shake($('#go'))}
+  }finally{
+    clearInterval(timer);sk.forEach(e=>e.remove());keepAwake(false);setBusy(false);ctrl=null;render();
+  }
+}
+async function stop(){try{await fetch(base+'/sdapi/v1/interrupt',{method:'POST'});toast('中止を依頼しました')}catch(e){toast('中止できませんでした','err')}}
+
+function b64blob(b){const bin=atob(b),a=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)a[i]=bin.charCodeAt(i);return new Blob([a],{type:'image/png'})}
+function fname(it){const d=new Date(),p=n=>String(n).padStart(2,'0');return `sd_${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}_${it.seed}.png`}
+function openLb(i){cur=items[i];$('#lbImg').src='data:image/png;base64,'+cur.b64;$('#lb').classList.add('on')}
+function closeLb(){$('#lb').classList.remove('on')}
+function save(){if(!cur)return;const a=document.createElement('a');a.href=URL.createObjectURL(b64blob(cur.b64));a.download=fname(cur);document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),5000);toast('保存しました（ダウンロードフォルダ）')}
+async function share(){
+  if(!cur)return;const f=new File([b64blob(cur.b64)],fname(cur),{type:'image/png'});
+  try{if(navigator.canShare&&navigator.canShare({files:[f]})){await navigator.share({files:[f]})}else{toast('この環境では共有できません。保存を使ってください','err')}}catch(e){}
+}
+
+$('#btnSet').onclick=()=>{$('#baseUrl').value=base;openSheet()};
+$('#closeSet').onclick=closeSheet;$('#sheetBg').onclick=closeSheet;
+$('#conn').onclick=async()=>{if(await connect())setTimeout(closeSheet,500)};
+$('#model').onchange=changeModel;
+$('#go').onclick=generate;$('#stop').onclick=stop;
+$('#rnd').onclick=()=>{$('#seed').value=-1;saveForm()};
+$('#lbClose').onclick=closeLb;$('#lbSave').onclick=save;$('#lbShare').onclick=share;
+$('#lbSeed').onclick=()=>{if(cur){$('#seed').value=cur.seed;saveForm();closeLb();toast('シードを '+cur.seed+' に設定しました')}};
+$('#wake').checked=S.get('wake',true);$('#wake').onchange=()=>S.set('wake',$('#wake').checked);
+document.querySelectorAll('#sizeChips .chip').forEach(c=>c.onclick=()=>{$('#width').value=c.dataset.w;$('#height').value=c.dataset.h;syncOut();saveForm()});
+F.forEach(id=>$('#'+id).addEventListener('input',()=>{syncOut();saveForm()}));
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&busy)keepAwake(true)});
+
+loadForm();render();
+if(base){$('#baseUrl').value=base;setStatus('wait');jget(base+'/sdapi/v1/samplers',8000).then(()=>setStatus('ok')).catch(()=>setStatus('ng'))}
+if('serviceWorker' in navigator&&location.protocol==='https:'){navigator.serviceWorker.register('sw.js').catch(()=>{})}
+</script>
+</body>
+</html>
