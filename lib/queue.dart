@@ -324,7 +324,7 @@ class QueuePanel extends StatelessWidget {
   final JobQueue q;
   const QueuePanel({super.key, required this.q});
 
-  static const _modeName = {'t2v': '文字', 'i2v': '画像', 'ref2v': '参照画像', 'v2v': '参照動画', 'swap': '入れ替え'};
+  static const _modeName = {'t2v': '文字', 'i2v': '画像', 'idle': '動く画像', 'ref2v': '参照画像', 'v2v': '参照動画', 'swap': '入れ替え'};
 
   @override
   Widget build(BuildContext context) {

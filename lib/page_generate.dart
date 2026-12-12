@@ -18,6 +18,16 @@ class GeneratePage extends StatefulWidget {
 
 class _GeneratePageState extends State<GeneratePage> {
   String mode = 't2v';
+  // 「動く画像」モード: 画像1枚を、その場で静かに動くループ風の映像にする（実体は i2v + 専用プロンプト）
+  String idleStyle = 'calm';
+  static const Map<String, List<String>> idleStyles = {
+    'calm': ['やさしい呼吸', 'gentle breathing motion in the chest and shoulders, slow natural blinking, very subtle head sway'],
+    'hair': ['髪と服がゆれる', 'soft breeze gently moving the hair strands and clothing, slow natural blinking, subtle breathing, tiny head movement'],
+    'smile': ['まばたき＋ほほえみ', 'slow natural blinking, a faint gentle smile, subtle breathing, eyes with a slight glint, tiny head tilt'],
+  };
+  String get _idlePrompt => 'Idle loop animation of the exact character in the reference image. ${idleStyles[idleStyle]![1]}. '
+      'The character stays in the same pose and position, the camera is completely static, the background does not change, '
+      'no scene cut, no zoom, no new objects, the final frame returns to the starting pose for a seamless loop. No speech, no music, quiet room tone only.';
   final ja = TextEditingController(), en = TextEditingController(), lines = TextEditingController(), hair = TextEditingController(), outfit = TextEditingController(), seedCtl = TextEditingController();
   final List<XFile> images = [];
   XFile? refVideo;
@@ -97,7 +107,7 @@ class _GeneratePageState extends State<GeneratePage> {
     return list.firstWhere((p) => p.id == preset, orElse: () => PresetInfo(preset, preset, 10, 12, false));
   }
 
-  int get maxImages => mode == 'i2v' ? 1 : (mode == 'ref2v' ? 3 : 0);
+  int get maxImages => (mode == 'i2v' || mode == 'idle') ? 1 : (mode == 'ref2v' ? 3 : 0);
 
   // 参照動画の中身を読み取って、H3用の英語プロンプトを作る
   Future<void> _videoPrompt() async {
@@ -183,8 +193,8 @@ class _GeneratePageState extends State<GeneratePage> {
     final st = s.status;
     if (st == null || !st.isRunning) { setState(() => error = '接続できていません。接続タブで再接続してください'); return; }
     if (mode == 'v2v' && refVideo == null) { setState(() => error = '参照する動画をえらんでください'); return; }
-    if ((mode == 'i2v' || mode == 'ref2v') && images.isEmpty) { setState(() => error = '画像をえらんでください'); return; }
-    if (ja.text.trim().isEmpty && en.text.trim().isEmpty) { setState(() => error = 'プロンプトを入れてください（ランダム生成も使えます）'); return; }
+    if ((mode == 'i2v' || mode == 'ref2v' || mode == 'idle') && images.isEmpty) { setState(() => error = '画像をえらんでください'); return; }
+    if (mode != 'idle' && ja.text.trim().isEmpty && en.text.trim().isEmpty) { setState(() => error = 'プロンプトを入れてください（ランダム生成も使えます）'); return; }
     final p = _preset();
     if (seconds > p.maxSec) seconds = p.maxSec;
     setState(() { error = null; busyText = true; });
@@ -205,7 +215,9 @@ class _GeneratePageState extends State<GeneratePage> {
       for (var i = 0; i < count; i++) {
         final seed = seedFixed ? base + i : rnd.nextInt(1 << 31);
         list.add(GenJob(
-          id: 'q${DateTime.now().microsecondsSinceEpoch}_$i', mode: mode, ja: ja.text.trim(), en: en.text.trim(), lines: lines.text.trim(),
+          id: 'q${DateTime.now().microsecondsSinceEpoch}_$i', mode: mode == 'idle' ? 'i2v' : mode,
+          ja: mode == 'idle' ? '動く画像（${idleStyles[idleStyle]![0]}）' : ja.text.trim(),
+          en: mode == 'idle' ? _idlePrompt : en.text.trim(), lines: mode == 'idle' ? '' : lines.text.trim(),
           ratio: ratio, preset: preset, lora: lora, checkpoint: s.checkpoint, profile: s.profile,
           enc: (s.enc32 && s.profile.isEmpty) ? '32b' : '', seconds: seconds, seed: seed, estMin: p.estMin,
           loraStrength: loraStrength, fast: s.fast,
@@ -243,6 +255,7 @@ class _GeneratePageState extends State<GeneratePage> {
       SegmentedButton<String>(
         segments: const [
           ButtonSegment(value: 't2v', label: Text('文字')),
+          ButtonSegment(value: 'idle', label: Text('動く画像')),
           ButtonSegment(value: 'i2v', label: Text('画像')),
           ButtonSegment(value: 'ref2v', label: Text('参照画像')),
           ButtonSegment(value: 'v2v', label: Text('参照動画')),
@@ -276,8 +289,14 @@ class _GeneratePageState extends State<GeneratePage> {
           if (images.length < maxImages)
             InkWell(onTap: _pick, child: Container(width: 96, height: 96, decoration: BoxDecoration(border: Border.all(color: Colors.grey), borderRadius: BorderRadius.circular(8)), child: const Icon(Icons.add_photo_alternate_outlined))),
         ])),
-        Text(mode == 'i2v' ? '最初のフレームになる画像を1枚' : '参照する画像を最大3枚（人物や物など）', style: const TextStyle(fontSize: 12, color: Colors.grey)),
+        Text((mode == 'i2v' || mode == 'idle') ? '最初のフレームになる画像を1枚' : '参照する画像を最大3枚（人物や物など）', style: const TextStyle(fontSize: 12, color: Colors.grey)),
       ],
+      if (mode == 'idle') ...[
+        const SizedBox(height: 12),
+        const Text('動かし方'),
+        _chips<String>(idleStyles.keys.toList(), idleStyle, (k) => idleStyles[k]![0], (v) => setState(() => idleStyle = v)),
+        const Padding(padding: EdgeInsets.only(top: 4), child: Text('画像を1枚えらぶだけで、その場でゆっくり動く映像になります（プロンプト入力は不要）。履歴ではくり返し再生されます。長さは5秒がおすすめです。', style: TextStyle(fontSize: 12, color: Colors.grey))),
+      ] else ...[
       const SizedBox(height: 12),
       TextField(controller: ja, minLines: 2, maxLines: null, keyboardType: TextInputType.multiline, decoration: const InputDecoration(labelText: 'プロンプト（日本語）', border: OutlineInputBorder())),
       const SizedBox(height: 8),
@@ -298,6 +317,7 @@ class _GeneratePageState extends State<GeneratePage> {
       TextField(controller: en, minLines: 2, maxLines: null, keyboardType: TextInputType.multiline, decoration: const InputDecoration(labelText: '英語プロンプト（直せます）', border: OutlineInputBorder())),
       const SizedBox(height: 8),
       TextField(controller: lines, minLines: 1, maxLines: null, keyboardType: TextInputType.multiline, decoration: const InputDecoration(labelText: 'セリフ（日本語・そのまま話します）', hintText: '例: こんにちは、今日もいい天気だね', helperText: '英語に変換するとき、または予約するときに、発音の指定つきで英語プロンプトへ入ります', helperMaxLines: 2, border: OutlineInputBorder())),
+      ],
       const SizedBox(height: 16),
       const Text('長さ'),
       _chips<int>(durs, seconds, (v) => '$v秒', (v) => setState(() => seconds = v)),
