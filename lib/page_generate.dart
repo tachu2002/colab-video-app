@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:file_picker/file_picker.dart';
 import 'api.dart';
 import 'widgets.dart';
 import 'store.dart';
@@ -130,12 +131,34 @@ class _GeneratePageState extends State<GeneratePage> {
     if (f != null) setState(() => refVideo = f);
   }
 
+  // 画像のえらび方: 端末のファイル（ダウンロード・ドキュメントなど）／写真アプリ の2通り
   Future<void> _pick() async {
     final room = maxImages - images.length;
     if (room <= 0) return;
-    final files = await _picker.pickMultiImage(maxWidth: 1280, maxHeight: 1280, imageQuality: 90, limit: room < 2 ? 2 : room);
-    if (files.isEmpty) return;
-    setState(() => images.addAll(files.take(room)));
+    final from = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(leading: const Icon(Icons.folder_open), title: const Text('端末のファイルからえらぶ'), subtitle: const Text('ダウンロードなど、フォルダの中の画像'), onTap: () => Navigator.pop(c, 'file')),
+        ListTile(leading: const Icon(Icons.photo_library_outlined), title: const Text('写真アプリからえらぶ'), onTap: () => Navigator.pop(c, 'photo')),
+      ])),
+    );
+    if (from == null) return;
+    try {
+      if (from == 'file') {
+        final r = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp'], allowMultiple: room > 1);
+        if (r == null) return;
+        final files = [for (final f in r.files) if (f.path != null) XFile(f.path!)];
+        if (files.isEmpty) return;
+        setState(() { error = null; images.addAll(files.take(room)); });
+      } else {
+        // 縮小・再圧縮で画質を落とさないよう、元の大きさのまま取り込む
+        final files = await _picker.pickMultiImage(limit: room < 2 ? 2 : room);
+        if (files.isEmpty) return;
+        setState(() { error = null; images.addAll(files.take(room)); });
+      }
+    } catch (e) {
+      setState(() => error = '画像を読み込めませんでした: $e');
+    }
   }
 
   // セリフ欄は、英語に変換するとき（または予約するとき）に、発音の指定つきの台詞タグとして英語プロンプトへ反映する
@@ -289,7 +312,7 @@ class _GeneratePageState extends State<GeneratePage> {
           if (images.length < maxImages)
             InkWell(onTap: _pick, child: Container(width: 96, height: 96, decoration: BoxDecoration(border: Border.all(color: Colors.grey), borderRadius: BorderRadius.circular(8)), child: const Icon(Icons.add_photo_alternate_outlined))),
         ])),
-        Text((mode == 'i2v' || mode == 'idle') ? '最初のフレームになる画像を1枚' : '参照する画像を最大3枚（人物や物など）', style: const TextStyle(fontSize: 12, color: Colors.grey)),
+        Text((mode == 'i2v' || mode == 'idle') ? '最初のフレームになる画像を1枚（縦横比が違う場合は、人物をゆがめず中央で自動的に切り抜きます）' : '参照する画像を最大3枚（人物や物など）', style: const TextStyle(fontSize: 12, color: Colors.grey)),
       ],
       if (mode == 'idle') ...[
         const SizedBox(height: 12),
