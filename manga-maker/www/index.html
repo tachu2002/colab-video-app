@@ -124,6 +124,51 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
 @keyframes draw{to{stroke-dashoffset:0}}
 @keyframes bounce{40%{transform:scale(1.12)}70%{transform:scale(.96)}}
 .sticky-gen{position:sticky;bottom:calc(66px + env(safe-area-inset-bottom));z-index:10}
+/* progress box（シークバー＋予定時間） */
+.pbox{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:11px 12px;margin-top:10px;animation:slideDown .25s var(--ease)}
+.pbox-top{display:flex;align-items:center;gap:8px;font-size:13.5px}
+.pbox-top b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.pbox-top .ppct{font-variant-numeric:tabular-nums;color:var(--accent2);font-weight:700}
+.pbox .progress{margin:8px 0 5px}
+.pbox-bot{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums}
+.pbox.done .spinner{display:none}
+.pbox.done .progress>i{background:var(--ok)}
+.pbox.ng .progress>i{background:var(--ng)}
+.pbox.sub{background:transparent;border-style:dashed;padding:8px 10px}
+/* Colab の状態 */
+.cstate{display:flex;align-items:center;gap:12px;padding:12px;border-radius:12px;background:var(--panel2);margin-top:6px}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:99px;font-weight:700;font-size:13px;background:#3a3a4a;white-space:nowrap}
+.badge::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
+.badge.ok{color:var(--ok);background:rgba(79,209,139,.13)}
+.badge.wait{color:var(--warn);background:rgba(255,204,77,.12)}
+.badge.wait::before{animation:pulse 1.2s infinite}
+.badge.ng{color:var(--ng);background:rgba(255,93,108,.12)}
+.badge.off{color:var(--sub)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:13px;margin-top:10px}
+.kv dt{color:var(--sub)} .kv dd{margin:0;overflow-wrap:anywhere}
+.steps{display:flex;gap:6px;margin-top:10px}
+.steps span{flex:1;height:5px;border-radius:9px;background:var(--line);transition:background .3s}
+.steps span.on{background:var(--accent)} .steps span.done{background:var(--ok)}
+.refcount{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;color:var(--sub)}
+.thumb.more{display:grid;place-items:center;font-weight:700;color:var(--sub);font-size:15px}
+.result{margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(79,209,139,.08);border:1px solid rgba(79,209,139,.3);font-size:13px;line-height:1.7;animation:slideDown .25s var(--ease)}
+.chip.dim{opacity:.45}
+.chip:disabled{opacity:.45}
+
+/* 全画面ビューア */
+.reader{position:fixed;inset:0;z-index:60;background:#0b0b0f;display:flex;flex-direction:column;opacity:0;pointer-events:none;transition:opacity .25s var(--ease)}
+.reader.show{opacity:1;pointer-events:auto}
+.reader .rd-top,.reader .rd-bot{display:flex;align-items:center;gap:8px;padding:10px 12px;background:rgba(20,20,28,.92);transition:transform .25s var(--ease),opacity .25s}
+.reader .rd-top{padding-top:calc(10px + env(safe-area-inset-top))}
+.reader .rd-bot{padding-bottom:calc(10px + env(safe-area-inset-bottom));flex-direction:column;align-items:stretch}
+.reader.ui-off .rd-top{transform:translateY(-100%);opacity:0}
+.reader.ui-off .rd-bot{transform:translateY(100%);opacity:0}
+.reader .rd-stage{flex:1;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:pan-y;position:relative}
+.reader.zoom .rd-stage{overflow:auto;display:block;touch-action:auto}
+.reader .rd-stage img{max-width:100%;max-height:100%;object-fit:contain;transition:opacity .2s;user-select:none;-webkit-user-drag:none}
+.reader.zoom .rd-stage img{max-width:none;max-height:none;width:200%}
+.reader .rd-skel{position:absolute;width:70%;aspect-ratio:12/17;border-radius:6px;display:none}
+.reader .rd-bot .progress{margin:0 0 8px}
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
 </style>
 </head>
@@ -139,18 +184,54 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
 <!-- ============ 接続 ============ -->
 <section class="view" id="v-conn">
   <div class="card">
-    <h2><span class="n">1</span>Colab とつなぐ</h2>
-    <p class="hint">Colab で「漫画メーカー サーバー」ノートブックを動かし、最後に出るアドレスを貼り付けてください。L4 でも T4 でも動きます。</p>
-    <label class="f">サーバーのアドレス</label>
-    <div class="row">
-      <input type="url" id="srvUrl" class="grow" placeholder="https://〜.trycloudflare.com" autocomplete="off" autocapitalize="off" spellcheck="false">
-      <button class="btn" id="btnPaste">貼り付け</button>
+    <h2><span class="n">1</span>Colab の状態</h2>
+    <div class="cstate">
+      <span class="badge off" id="cBadge">未設定</span>
+      <div class="grow mini" id="cMsg">Colab とまだつないでいません</div>
     </div>
-    <div class="row" style="margin-top:10px">
-      <button class="btn primary grow" id="btnConnect">接続する</button>
+    <div class="steps" id="cSteps" style="display:none"><span></span><span></span><span></span></div>
+    <div id="cProg"></div>
+    <dl class="kv" id="cKv" style="display:none">
+      <dt>GPU</dt><dd id="cGpu">—</dd>
+      <dt>最終更新</dt><dd id="cAge">—</dd>
+      <dt>サーバー</dt><dd id="cUrl">—</dd>
+    </dl>
+    <div class="row" style="margin-top:12px;flex-wrap:wrap">
+      <button class="btn primary grow" id="btnOpenColab">Colabを開いて起動する</button>
     </div>
-    <div class="status" id="connStatus" style="display:none"></div>
+    <div class="row" style="margin-top:8px">
+      <button class="btn grow" id="btnReload">今すぐ読み直す</button>
+      <button class="btn grow" id="btnTest">接続テスト</button>
+    </div>
+    <p class="hint">Colab で「すべてのセルを実行」すると、準備の進み具合がここに出て、終わると自動でつながります。アドレスの貼り付けは要りません。</p>
   </div>
+
+  <details class="card acc" id="linkCard">
+    <summary>つなぎ番号（最初の1回だけ）<span class="arrow">▶</span></summary>
+    <div class="acc-body">
+      <p class="hint">Colab の①のセルに出る「📱 漫画メーカーアプリにつなぐ」を押すと自動で入ります。パソコンで Colab を開いたときは、①に出る「つなぎ番号」をコピーして貼り付けてください。</p>
+      <div class="row" style="margin-top:8px">
+        <input type="text" id="driveId" class="grow" placeholder="つなぎ番号（またはドライブの共有リンク）" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button class="btn" id="btnPasteId">貼り付け</button>
+      </div>
+    </div>
+  </details>
+
+  <details class="card acc" id="manualCard">
+    <summary>うまくいかない時は（アドレスを直接入れる）<span class="arrow">▶</span></summary>
+    <div class="acc-body">
+      <p class="hint">Colab の③のセルに出る <b>https://〜.trycloudflare.com</b> を貼り付けて「接続する」を押してください。</p>
+      <div class="row" style="margin-top:8px">
+        <input type="url" id="srvUrl" class="grow" placeholder="https://〜.trycloudflare.com" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button class="btn" id="btnPaste">貼り付け</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary grow" id="btnConnect">接続する</button>
+      </div>
+    </div>
+  </details>
+  <div class="status" id="connStatus" style="display:none;margin:-4px 0 14px"></div>
+
   <div class="card">
     <h2>デモモード</h2>
     <p class="hint">サーバーなしで画面の流れだけ試せます（絵は仮の図形になります）。</p>
@@ -160,19 +241,31 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
   </div>
   <div class="card">
     <h2>使い方のながれ</h2>
-    <p class="hint">① 接続 → ② 「作る」で参考画像・形式・あらすじを入れる → ③ 「ネーム」でコマとセリフを直す → ④ 「漫画」で仕上がりを見て保存。描いた絵はこの端末に残るので、接続が切れても続きから描けます。</p>
+    <p class="hint">① Colab を起動（自動でつながる）→ ② 「作る」で参考画像（画像・zip）・形式・あらすじを入れる → ③ 「ネーム」でコマとセリフを直す → ④ 「漫画」で仕上がりを見て保存。描いた絵はこの端末に残るので、接続が切れても続きから描けます。</p>
   </div>
 </section>
+
 
 <!-- ============ 作る ============ -->
 <section class="view" id="v-make">
   <div class="card">
     <h2><span class="n">1</span>参考画像（画風のお手本）</h2>
-    <p class="hint">真似したい絵柄の画像を1〜8枚。同じ作品・同じ作者の絵をまとめて入れるほど画風が安定します。登場人物の絵を入れると見た目も寄せます。</p>
+    <p class="hint">真似したい絵柄の画像や、漫画のページをまとめた <b>zip</b> を入れてください。枚数の制限はありません。zip の中はファイル名の順（ページ順）に読みます。</p>
     <div class="thumbs" id="refThumbs"></div>
-    <input type="file" id="fileRef" accept="image/*" multiple hidden>
+    <div class="refcount" id="refCount"></div>
+    <input type="file" id="fileRef" accept="image/*,.zip,application/zip,application/x-zip-compressed" multiple hidden>
+    <div id="refProg"></div>
+    <label class="f">参考画像の使い方</label>
+    <div class="chips" id="readChips">
+      <button class="chip" data-read="0">絵柄だけ参考にする</button>
+      <button class="chip" data-read="1">話の流れも読む</button>
+    </div>
+    <p class="hint" id="readHint"></p>
     <label class="f">補足（任意）</label>
     <input type="text" id="refNotes" placeholder="例：左の女の子は「ミナ」、黒髪の男の子は「ソウタ」">
+    <button class="btn block" id="btnAnalyze" style="margin-top:12px">参考画像を読み込む</button>
+    <div id="anaProg"></div>
+    <div id="anaResult"></div>
   </div>
 
   <div class="card">
@@ -183,17 +276,23 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
       <button class="chip" data-fmt="pages" data-count="20">20ページ</button>
       <button class="chip" data-fmt="custom">その他</button>
     </div>
-    <div class="row" id="countRow" style="margin-top:10px">
-      <label class="mini" id="countLabel" style="white-space:nowrap">本数</label>
-      <input type="number" id="countInput" min="1" max="40" value="1" style="width:90px">
-      <span class="mini" id="countHint"></span>
-    </div>
     <div id="customRow" style="display:none;margin-top:8px">
       <div class="chips">
         <button class="chip" data-sub="yonkoma">4コマを複数本</button>
         <button class="chip" data-sub="pages">ページ数を指定</button>
       </div>
     </div>
+    <div class="row" id="countRow" style="margin-top:10px">
+      <label class="mini" id="countLabel" style="white-space:nowrap">本数</label>
+      <input type="number" id="countInput" min="1" max="40" value="1" style="width:90px">
+      <span class="mini" id="countHint"></span>
+    </div>
+    <label class="f">ネーム（長さ・コマ割り）</label>
+    <div class="chips" id="nameChips">
+      <button class="chip" data-auto="0">数を指定する</button>
+      <button class="chip" data-auto="1">おまかせ</button>
+    </div>
+    <p class="hint" id="nameHint"></p>
   </div>
 
   <div class="card">
@@ -215,16 +314,28 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
 
   <div class="card">
     <h2><span class="n">4</span>あらすじ</h2>
+    <div class="chips" id="synChips">
+      <button class="chip" data-syn="manual">自分で書く</button>
+      <button class="chip" data-syn="auto">完全おまかせ</button>
+      <button class="chip" data-syn="recast">同じ話を別キャラで</button>
+      <button class="chip" data-syn="sequel">続きを予想</button>
+    </div>
+    <p class="hint" id="synHint"></p>
+    <div id="synAutoBox" style="display:none">
+      <label class="f">こんな話がいい（任意）</label>
+      <input type="text" id="synHintInput" placeholder="例：学園コメディ、最後は少し泣ける感じ">
+      <button class="btn block" id="btnSynopsis" style="margin-top:10px">あらすじを作る</button>
+      <div id="synProg"></div>
+    </div>
+    <label class="f">あらすじ（直せます）</label>
     <textarea id="synopsis" rows="7" placeholder="例：転校生のミナは、屋上で毎日パンを食べている無口な男子ソウタが気になる。ある日、ソウタのパンをカラスが奪い……"></textarea>
     <p class="hint">登場人物の名前・性格・結末まで書くと、コマ割りとセリフが良くなります。</p>
   </div>
 
   <button class="btn primary block" id="btnPlan">ネームを作る</button>
-  <div class="card" id="planProgress" style="display:none;margin-top:14px">
-    <div class="row"><div class="spinner"></div><b id="planMsg">準備中</b></div>
-    <div class="progress" id="planBar"><i></i></div>
-  </div>
+  <div id="planProg"></div>
 </section>
+
 
 <!-- ============ ネーム ============ -->
 <section class="view" id="v-story">
@@ -250,10 +361,7 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
         <button class="btn primary grow" id="btnGen">全部のコマを描く</button>
         <button class="btn danger" id="btnStop" style="display:none">中止</button>
       </div>
-      <div id="genInfo" style="display:none">
-        <div class="progress" id="genBar"><i></i></div>
-        <div class="mini" id="genMsg"></div>
-      </div>
+      <div id="genProg"></div>
     </div>
   </div>
 </section>
@@ -262,8 +370,16 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
 <section class="view" id="v-manga">
   <div id="mangaEmpty" class="empty-state">まだ漫画がありません。<br>ネームを作ってコマを描くと、ここにページが並びます。</div>
   <div id="mangaBody" style="display:none">
-    <div class="row" style="margin-bottom:12px">
-      <button class="btn primary grow" id="btnSaveAll">全ページを保存</button>
+    <div class="card">
+      <h2>仕上がり</h2>
+      <p class="hint" id="mangaInfo" style="margin-top:0"></p>
+      <div class="row"><button class="btn primary grow" id="btnRead">アプリで読む</button></div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn grow" id="btnZip">zipでまとめて保存</button>
+        <button class="btn grow" id="btnSaveAll">1枚ずつ全部保存</button>
+      </div>
+      <div id="saveProg"></div>
+      <p class="hint">保存先はこのスマホの中の「ダウンロード/MangaMaker」フォルダです。インターネット上には保存しません。1枚だけ保存するときは、各ページの下の「この1枚を保存」を押してください。</p>
     </div>
     <p class="hint" style="margin:0 0 12px">吹き出しは指で動かせます。コマをタップすると描き直しやセリフの変更ができます。</p>
     <div id="pagesView"></div>
@@ -278,6 +394,14 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
   <button data-v="manga"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 5h7a3 3 0 013 3v12a2.5 2.5 0 00-2.5-2.5H2z"/><path d="M22 5h-7a3 3 0 00-3 3v12a2.5 2.5 0 012.5-2.5H22z"/></svg>漫画</button>
 </nav>
 
+<div class="reader" id="reader" aria-modal="true" role="dialog">
+  <div class="rd-top"><button class="btn small ghost" id="rdClose">✕ 閉じる</button><span class="grow"></span><b id="rdCount">1 / 1</b><span class="grow"></span><button class="btn small" id="rdSave">この1枚を保存</button></div>
+  <div class="rd-stage" id="rdStage"><div class="rd-skel skeleton" id="rdSkel"></div><img id="rdImg" alt="漫画のページ" draggable="false"></div>
+  <div class="rd-bot"><div class="progress" id="rdBar"><i></i></div>
+    <div class="row"><button class="btn grow" id="rdNext">← 次へ</button><button class="btn grow" id="rdPrev">前へ →</button></div>
+    <div class="mini" style="text-align:center;margin-top:6px">右へ払う・左側をタップで次へ（右から左へ読みます）。ダブルタップで拡大</div>
+  </div>
+</div>
 <div class="backdrop" id="backdrop"></div>
 <div class="modal" id="modal">
   <div id="modalText" style="line-height:1.7;margin-bottom:16px"></div>
@@ -325,8 +449,13 @@ const DB = {
   db: null,
   open() {
     return new Promise((res, rej) => {
-      const r = indexedDB.open("manga-maker", 1);
-      r.onupgradeneeded = () => { r.result.createObjectStore("kv"); r.result.createObjectStore("img"); };
+      const r = indexedDB.open("manga-maker", 2);
+      r.onupgradeneeded = () => {
+        const names = r.result.objectStoreNames;
+        if (!names.contains("kv")) r.result.createObjectStore("kv");
+        if (!names.contains("img")) r.result.createObjectStore("img");
+        if (!names.contains("ref")) r.result.createObjectStore("ref"); // 参考画像 {url, thumb, name}
+      };
       r.onsuccess = () => { this.db = r.result; res(); };
       r.onerror = () => rej(r.error);
     });
@@ -334,7 +463,7 @@ const DB = {
   tx(store, mode, fn) {
     return new Promise((res, rej) => {
       const t = this.db.transaction(store, mode); const s = t.objectStore(store);
-      const q = fn(s); t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error);
+      const q = fn(s); t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
     });
   },
   get(store, k) { return this.tx(store, "readonly", s => s.get(k)); },
@@ -356,25 +485,85 @@ function dataUrlToImage(url) {
 
 /* ---------------- 状態 ---------------- */
 const DEFAULT_PROJECT = () => ({
-  format: "yonkoma", count: 1, fmtChip: "yonkoma1",
+  format: "yonkoma", count: 1, fmtChip: "yonkoma1", autoName: false,
   mode: "style", strength: 0.8, color: "auto",
-  synopsis: "", notes: "", refs: [], refsSig: "",
+  synopsis: "", synMode: "manual", synHint: "", notes: "", refs: [], refsSig: "", readStory: false,
   analysis: null, storyboard: null, seedBase: Math.floor(Math.random() * 1e9),
 });
 let P = DEFAULT_PROJECT();
-let S = { url: "", demo: false };
-let server = { ok: false, info: null, refId: null };
+let S = { url: "", demo: false, driveId: "", urlFrom: "" };
+let server = { ok: false, info: null, refId: null, refSig: "", url: "" };
 let saveTimer = null;
 function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(() => DB.put("kv", "project", P), 400); }
 function saveSettings() { DB.put("kv", "settings", S); }
 
+/* ---------------- 進み具合（シークバー＋予定時間） ---------------- */
+function fmtDur(sec) {
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 60) return `${sec}秒`;
+  const m = Math.floor(sec / 60), s = sec % 60;
+  if (sec < 600) return s ? `${m}分${s}秒` : `${m}分`;
+  if (sec < 3600) return `${m}分`;
+  return `${Math.floor(m / 60)}時間${m % 60 ? (m % 60) + "分" : ""}`;
+}
+function clockAt(ms) { const d = new Date(ms); return `${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; }
+const PROGS = new Set();
+class Prog {
+  constructor(parent, msg = "準備中", { sub = false } = {}) {
+    this.el = document.createElement("div"); this.el.className = "pbox" + (sub ? " sub" : "");
+    this.el.innerHTML = `<div class="pbox-top"><div class="spinner"></div><b></b><span class="ppct"></span></div>
+      <div class="progress"><i></i></div><div class="pbox-bot"><span class="psub"></span><span class="peta"></span></div>`;
+    this.msgEl = this.el.querySelector("b"); this.pctEl = this.el.querySelector(".ppct");
+    this.bar = this.el.querySelector(".progress"); this.subEl = this.el.querySelector(".psub"); this.etaEl = this.el.querySelector(".peta");
+    this.endAt = null; this.p = null; this.t0 = Date.now();
+    (typeof parent === "string" ? $(parent) : parent).appendChild(this.el);
+    PROGS.add(this); this.set(null, null, msg);
+  }
+  /** p: 0〜1（null なら長さ不明）、eta: 残り秒（null なら経過から推定） */
+  set(p, eta, msg, sub) {
+    if (msg != null) this.msgEl.textContent = msg;
+    if (sub != null) this.subEl.textContent = sub;
+    this.p = p;
+    this.bar.classList.toggle("indet", p == null);
+    this.bar.firstElementChild.style.width = p == null ? "" : Math.round(Math.min(1, p) * 1000) / 10 + "%";
+    this.pctEl.textContent = p == null ? "" : Math.floor(Math.min(1, p) * 100) + "%";
+    if (eta == null && p != null && p > 0.03) eta = (Date.now() - this.t0) / 1000 * (1 - p) / p;
+    if (eta != null) {
+      const at = Date.now() + eta * 1000;
+      // 表示が飛ばないよう、少しずつ合わせる
+      this.endAt = this.endAt == null ? at : this.endAt * 0.6 + at * 0.4;
+    }
+    this.tick();
+    return this;
+  }
+  tick() {
+    if (this.endAt == null) { this.etaEl.textContent = this.p == null ? "時間を計っています…" : ""; return; }
+    const rem = (this.endAt - Date.now()) / 1000;
+    this.etaEl.textContent = rem > 1.5 ? `あと約${fmtDur(rem)}（${clockAt(this.endAt)}ごろ終了予定）` : "もうすぐ終わります";
+  }
+  done(msg = "完了", keepMs = 1800) {
+    PROGS.delete(this); this.el.classList.add("done");
+    this.set(1, 0, msg); this.etaEl.textContent = `${fmtDur((Date.now() - this.t0) / 1000)}かかりました`;
+    if (keepMs >= 0) setTimeout(() => this.remove(), keepMs);
+    return this;
+  }
+  fail(msg) { PROGS.delete(this); this.el.classList.add("ng", "done"); this.msgEl.textContent = msg; this.etaEl.textContent = ""; setTimeout(() => this.remove(), 4000); }
+  remove() {
+    PROGS.delete(this);
+    const el = this.el;
+    el.animate([{ opacity: 1 }, { opacity: 0, transform: "translateY(-6px)" }], { duration: 220, easing: "ease-in" }).onfinish = () => el.remove();
+  }
+}
+setInterval(() => PROGS.forEach(p => p.tick()), 1000);
+
 /* ---------------- サーバー通信 ---------------- */
+function baseUrl() { return (S.url || "").replace(/\/+$/, ""); }
 async function http(path, body, timeout = 60000) {
   if (S.demo) return Demo.call(path, body);
   if (!S.url) throw new Error("サーバーのアドレスが未設定です");
   const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), timeout);
   try {
-    const r = await fetch(S.url.replace(/\/+$/, "") + path, {
+    const r = await fetch(baseUrl() + path, {
       method: body ? "POST" : "GET", signal: ctl.signal,
       headers: body ? { "Content-Type": "application/json" } : {},
       body: body ? JSON.stringify(body) : undefined,
@@ -388,93 +577,462 @@ async function http(path, body, timeout = 60000) {
     throw e;
   } finally { clearTimeout(tm); }
 }
-async function waitJob(jobId, onProgress) {
+/** 送った量が分かる POST（画像を送るとき用） */
+function xhrPost(path, body, onUp, timeout = 180000) {
+  if (S.demo) return Demo.upload(path, body, onUp);
+  return new Promise((res, rej) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", baseUrl() + path); x.timeout = timeout;
+    x.setRequestHeader("Content-Type", "application/json");
+    x.upload.onprogress = e => { if (e.lengthComputable && onUp) onUp(e.loaded, e.total); };
+    x.onload = () => {
+      let d = null; try { d = JSON.parse(x.responseText); } catch (_) {}
+      if (x.status >= 200 && x.status < 300) res(d);
+      else { const e = new Error((d && d.detail) || `エラー（${x.status}）`); e.status = x.status; rej(e); }
+    };
+    x.onerror = () => { const e = new Error("サーバーにつながりません"); e.net = true; rej(e); };
+    x.ontimeout = () => { const e = new Error("サーバーの応答がありません"); e.net = true; rej(e); };
+    x.send(JSON.stringify(body));
+  });
+}
+/** ジョブが終わるまで待つ。onProgress(job) に進み具合と残り時間が来る */
+async function waitJob(jobId, onProgress, interval = 1000) {
   let fails = 0;
   while (true) {
-    await sleep(S.demo ? 400 : 1500);
+    await sleep(S.demo ? 300 : interval);
     let j;
     try { j = await http("/job/" + jobId, null, 20000); fails = 0; }
-    catch (e) { if (e.net && ++fails < 8) continue; throw e; }
+    catch (e) { if (e.net && ++fails < 10) continue; throw e; }
     onProgress && onProgress(j);
     if (j.status === "done") return j.result;
     if (j.status === "error") throw new Error(j.error || "失敗しました");
   }
 }
+/** ジョブの進み具合を Prog に映す */
+const jobToProg = (pr, prefix = "") => j => pr.set(j.progress ?? null, j.eta ?? null, (prefix || "") + (j.message || ""));
 
-/* ---------------- 接続 ---------------- */
-let healthTimer = null;
+/* =====================================================================
+   Colab とつなぐ（Googleドライブの status.json を読む）
+   ===================================================================== */
+const COLAB_URL = "https://colab.research.google.com/github/tachu2002/colab-video-app/blob/main/manga-maker/colab/manga_server.ipynb";
+const STALE_SEC = 180;      // これより古い状態は「止まっている」とみなす
+let colab = { status: null, readAt: 0, error: "", fetching: false };
+let driveTimer = null, healthTimer = null, colabProg = null;
+const httpWaiters = {};
+window.__httpDone = (id, code, body) => { const w = httpWaiters[id]; if (w) { delete httpWaiters[id]; w(code, body); } };
+function nativeGet(url) {
+  return new Promise((res, rej) => {
+    const id = "h" + Math.random().toString(36).slice(2);
+    const tm = setTimeout(() => { delete httpWaiters[id]; rej(new Error("ドライブの応答がありません")); }, 25000);
+    httpWaiters[id] = (code, body) => { clearTimeout(tm); res({ code, body }); };
+    Bridge.httpGet(url, id);
+  });
+}
+async function getText(url) {
+  if (Bridge && Bridge.httpGet) { const r = await nativeGet(url); if (r.code >= 200 && r.code < 300) return r.body; throw new Error(r.code ? `ドライブから読めません（${r.code}）` : r.body); }
+  const r = await fetch(url, { cache: "no-store" }); if (!r.ok) throw new Error(`ドライブから読めません（${r.status}）`); return r.text();
+}
+function parseDriveId(text) {
+  const t = String(text || "").trim();
+  let m = t.match(/[?&]id=([A-Za-z0-9_-]{20,})/) || t.match(/\/d\/([A-Za-z0-9_-]{20,})/);
+  if (m) return m[1];
+  m = t.match(/^[A-Za-z0-9_-]{20,}$/); return m ? m[0] : "";
+}
+async function readDriveStatus() {
+  const id = S.driveId; if (!id) return null;
+  const urls = [`https://drive.usercontent.google.com/download?id=${id}&export=download&confirm=t&t=${Date.now()}`,
+                `https://drive.google.com/uc?export=download&id=${id}&t=${Date.now()}`];
+  let last;
+  for (const u of urls) {
+    try {
+      const txt = await getText(u);
+      const j = JSON.parse(txt);
+      if (j && j.app === "manga-maker") return j;
+      last = new Error("漫画メーカーの状態ファイルではありません");
+    } catch (e) { last = e instanceof SyntaxError ? new Error("共有されていないか、つなぎ番号が違います") : e; }
+  }
+  throw last;
+}
+function statusAge(st) { const t = Date.parse(st && st.updated_at || ""); return isNaN(t) ? Infinity : (Date.now() - t) / 1000; }
+function colabPhase(st) {
+  if (!st) return "none";
+  if (st.state === "stopped" || statusAge(st) > STALE_SEC) return "stopped";
+  if (st.state === "error") return "error";
+  if (st.state === "ready") return "ready";
+  return "starting";
+}
+async function pollDrive(now = false) {
+  clearTimeout(driveTimer);
+  if (S.demo || !S.driveId) { renderColab(); return; }
+  if (colab.fetching) return;
+  colab.fetching = true;
+  try {
+    const st = await readDriveStatus();
+    colab.status = st; colab.readAt = Date.now(); colab.error = "";
+    const ph = colabPhase(st);
+    if ((ph === "starting" || ph === "ready") && st.url && st.url !== S.url) {
+      S.url = st.url; S.urlFrom = "drive"; saveSettings(); $("#srvUrl").value = S.url;
+      server.ok = false; server.refId = null;
+    }
+    if (ph === "ready" && !server.ok) connect(true, true);
+    else if (ph === "starting" && st.url) watchHealth();
+  } catch (e) { colab.error = e.message; }
+  finally { colab.fetching = false; }
+  renderColab();
+  const ph = colabPhase(colab.status);
+  driveTimer = setTimeout(pollDrive, ph === "starting" ? 8000 : server.ok ? 30000 : 12000);
+}
+/** 起動中はサーバーに直接聞いて、細かい進み具合を出す */
+function watchHealth() {
+  clearTimeout(healthTimer);
+  const loop = async () => {
+    if (S.demo || !S.url || server.ok) return;
+    try {
+      const h = await http("/health", null, 10000);
+      server.info = h;
+      if (h.ok) { connect(true, true); return; }
+      if (h.loading) colab.live = { message: h.message, progress: h.progress, eta: h.eta, gpu: h.gpu, at: Date.now() };
+      renderColab();
+    } catch (_) { /* 入口がまだ準備中 */ }
+    healthTimer = setTimeout(loop, 2500);
+  };
+  loop();
+}
+function renderColab() {
+  const badge = $("#cBadge"), msg = $("#cMsg");
+  const set = (cls, label, text) => { badge.className = "badge " + cls; badge.textContent = label; msg.textContent = text; };
+  const st = colab.status, ph = colabPhase(st);
+  $("#linkCard").open = !S.driveId && !S.demo ? true : $("#linkCard").open;
+  $("#driveId").value = S.driveId || "";
+  const showProg = (p, eta, text, step) => {
+    if (!colabProg || !colabProg.el.isConnected) { $("#cProg").innerHTML = ""; colabProg = new Prog("#cProg", text); }
+    colabProg.set(p, eta, text, step);
+  };
+  const hideProg = () => { if (colabProg) { colabProg.remove(); colabProg = null; } };
+  $("#cSteps").style.display = "none";
+  if (S.demo) { set(server.ok ? "ok" : "off", server.ok ? "デモ" : "デモ", "デモモードで動いています（Colab は使いません）"); hideProg(); $("#cKv").style.display = "none"; return; }
+  if (server.ok) {
+    set("ok", "接続中", (server.info && server.info.gpu ? server.info.gpu + "で" : "") + "描けます" + (server.info && server.info.busy ? "（いま描いています）" : ""));
+    hideProg();
+  } else if (!S.driveId) {
+    set("off", "未設定", "Colab の①に出る「アプリにつなぐ」を押すか、つなぎ番号を入れてください");
+    hideProg();
+  } else if (!st && colab.error) {
+    set("ng", "読めません", colab.error); hideProg();
+  } else if (!st) {
+    set("wait", "確認中", "Colab の様子を確かめています"); hideProg();
+  } else if (ph === "stopped") {
+    set("off", "止まっています", "Colab が動いていません。「Colabを開いて起動する」から始めてください"); hideProg();
+  } else if (ph === "error") {
+    set("ng", "エラー", st.message || "Colab でエラーが出ました"); hideProg();
+  } else {
+    // 準備中：ドライブの情報か、サーバーから直接聞いた情報で進み具合を出す
+    const live = colab.live && Date.now() - colab.live.at < 15000 ? colab.live : null;
+    const step = st.step || 1, steps = st.steps || 3;
+    const label = ["", "部品を入れています", "サーバーを起動しています", "モデルを読み込んでいます"][step] || "準備中";
+    set("wait", "準備中", `${step}/${steps} ${label}`);
+    $("#cSteps").style.display = "flex";
+    $$("#cSteps span").forEach((s, i) => { s.className = i + 1 < step ? "done" : i + 1 === step ? "on" : ""; });
+    if (live) showProg(live.progress ?? null, live.eta ?? null, live.message || label, `${step}/${steps}`);
+    else showProg(st.progress ?? null, st.eta != null ? Math.max(0, st.eta - statusAge(st)) : null, st.message || label, `${step}/${steps}`);
+  }
+  const kvShow = !!(S.driveId && (st || server.ok));
+  $("#cKv").style.display = kvShow ? "grid" : "none";
+  if (kvShow) {
+    $("#cGpu").textContent = (server.info && server.info.gpu) || (st && st.gpu) || "—";
+    $("#cAge").textContent = st ? `${fmtDur(Math.min(statusAge(st), 99999))}前（${new Date(Date.parse(st.updated_at)).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}）` : "—";
+    $("#cUrl").textContent = S.url ? S.url.replace(/^https:\/\//, "") : "まだありません";
+  }
+  setDot(server.ok ? "ok" : (ph === "starting" ? "wait" : ""));
+}
+setInterval(() => { if ($("#v-conn").classList.contains("active")) renderColab(); }, 5000);
+function setDriveId(id, quiet) {
+  if (!id) { shake($("#driveId")); toast("つなぎ番号が見つかりません", "ng"); return; }
+  S.driveId = id; S.demo = false; $("#btnDemo").classList.remove("on"); saveSettings();
+  colab.status = null; colab.error = "";
+  if (!quiet) toast("つなぎ番号を覚えました。Colab の様子を読みに行きます", "ok");
+  renderColab(); pollDrive(true);
+}
+window.onDeepLink = link => {
+  const id = parseDriveId(link);
+  if (id) { setDriveId(id, true); toast("Colab とつなぎました", "ok"); showView("conn"); }
+};
+
+/* ---------------- 接続（サーバーに直接） ---------------- */
 function setDot(state) { const d = $("#connDot"); d.className = "dot" + (state === "ok" ? " ok" : state === "wait" ? " wait" : ""); }
 function renderConnStatus(h, err) {
   const box = $("#connStatus"); box.style.display = "flex";
   if (err) { box.innerHTML = `<span style="font-size:20px">⚠️</span><div><div class="big">つながりません</div><div class="mini">${esc(err)}</div></div>`; return; }
   if (!h) { box.innerHTML = `<div class="grow"><div class="skeleton sk-line" style="width:60%"></div><div class="skeleton sk-line" style="width:85%"></div></div>`; return; }
   if (h.error) { box.innerHTML = `<span style="font-size:20px">❌</span><div><div class="big">サーバーでエラー</div><div class="mini">${esc(h.error)}</div></div>`; return; }
-  if (h.loading) { box.innerHTML = `<div class="spinner"></div><div><div class="big">準備中…</div><div class="mini">${esc(h.message)}（初回は5〜10分）</div></div>`; return; }
+  if (h.loading) { box.innerHTML = `<div class="spinner"></div><div><div class="big">準備中…</div><div class="mini">${esc(h.message)}${h.eta ? `（あと約${fmtDur(h.eta)}）` : ""}</div></div>`; return; }
   const prof = h.profile === "small" ? "省メモリ設定（T4向け）" : h.profile === "large" ? "高品質設定（L4向け）" : "";
   box.innerHTML = `<svg class="check bounce" viewBox="0 0 54 54" style="width:34px;height:34px;margin:0"><circle cx="27" cy="27" r="24"/><path d="M16 28l7 7 15-16"/></svg><div><div class="big">${h.mock || S.demo ? "デモで接続中" : "接続しました"}</div><div class="mini">${esc(h.gpu || "")} ${prof}</div></div>`;
 }
-async function connect(silent = false) {
-  clearTimeout(healthTimer);
-  if (!S.demo) {
+let aliveTimer = null;
+async function connect(silent = false, auto = false) {
+  if (!S.demo && !auto) {
     const url = $("#srvUrl").value.trim();
     if (!/^https?:\/\/.+/.test(url)) { if (!silent) { shake($("#srvUrl")); toast("アドレスを入れてください", "ng"); } return; }
-    S.url = url; saveSettings();
+    if (url !== S.url) { server.refId = null; }
+    S.url = url; S.urlFrom = "manual"; saveSettings();
   }
-  setDot("wait"); renderConnStatus(null);
+  if (!silent) renderConnStatus(null);
+  if (!server.ok) setDot("wait");
   try {
     const h = await http("/health", null, 15000);
-    server.info = h; renderConnStatus(h);
-    if (h.ok) { server.ok = true; setDot("ok"); if (!silent) toast(S.demo ? "デモモードで動いています" : "接続しました", "ok"); }
-    else { server.ok = false; setDot(h.error ? "" : "wait"); if (!h.error) healthTimer = setTimeout(() => connect(true), 5000); }
+    server.info = h; if (!silent || !auto) renderConnStatus(h);
+    if (h.ok) {
+      const was = server.ok; server.ok = true; server.url = S.url;
+      if (!was) toast(S.demo ? "デモモードで動いています" : "Colab につながりました。描けます", "ok");
+      keepAlive();
+    } else { server.ok = false; if (!h.error) watchHealth(); }
   } catch (e) {
-    server.ok = false; setDot(""); renderConnStatus(null, e.message);
-    if (!silent) toast(e.message, "ng");
+    server.ok = false;
+    if (!silent) { renderConnStatus(null, e.message); toast(e.message, "ng"); }
   }
+  renderColab();
+}
+/** つながっている間、ときどき確かめる（切れたらドライブから新しいアドレスを探す） */
+function keepAlive() {
+  clearTimeout(aliveTimer);
+  aliveTimer = setTimeout(async () => {
+    if (!server.ok || S.demo) return;
+    try { server.info = await http("/health", null, 15000); keepAlive(); }
+    catch (e) { if (generating) { keepAlive(); return; } server.ok = false; toast("Colab との接続が切れました", "ng"); renderColab(); pollDrive(true); }
+  }, 25000);
+}
+async function readClip() {
+  try { return Bridge && Bridge.readClipboard ? Bridge.readClipboard() : await navigator.clipboard.readText(); } catch (_) { return ""; }
 }
 async function pasteUrl() {
-  let t = "";
-  try { t = Bridge && Bridge.readClipboard ? Bridge.readClipboard() : await navigator.clipboard.readText(); } catch (_) {}
+  const t = await readClip();
   const m = (t || "").match(/https:\/\/[^\s"'<>]+/);
-  if (m) { $("#srvUrl").value = m[0]; toast("貼り付けました"); connect(); }
+  if (m && !parseDriveId(m[0])) { $("#srvUrl").value = m[0]; toast("貼り付けました"); connect(); }
   else { shake($("#srvUrl")); toast("コピーされたアドレスが見つかりません", "ng"); }
 }
+async function pasteId() {
+  const id = parseDriveId(await readClip());
+  if (id) { $("#driveId").value = id; setDriveId(id); }
+  else { shake($("#driveId")); toast("コピーされたつなぎ番号が見つかりません", "ng"); }
+}
+function openColab() {
+  if (Bridge && Bridge.openUrl) Bridge.openUrl(COLAB_URL);
+  else window.open(COLAB_URL, "_blank");
+  toast("Colab で「ランタイム」→「すべてのセルを実行」を押してください", "", 5000);
+  if (S.driveId) setTimeout(() => pollDrive(true), 4000);
+}
 
-/* ---------------- 参考画像 ---------------- */
-function fileToDataUrl(file, max = 1024) {
-  return new Promise((res, rej) => {
-    const fr = new FileReader();
-    fr.onload = async () => {
-      try {
-        const im = await dataUrlToImage(fr.result);
-        const s = Math.min(1, max / Math.max(im.width, im.height));
-        const c = document.createElement("canvas"); c.width = Math.round(im.width * s); c.height = Math.round(im.height * s);
-        const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height); x.drawImage(im, 0, 0, c.width, c.height);
-        res(c.toDataURL("image/jpeg", 0.9));
-      } catch (e) { rej(e); }
-    };
-    fr.onerror = rej; fr.readAsDataURL(file);
-  });
+/* =====================================================================
+   参考画像（画像・zip。枚数の制限なし）
+   ===================================================================== */
+const IMG_EXT = /\.(jpe?g|png|webp|gif|bmp|avif)$/i;
+const MIME = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp", gif: "image/gif", bmp: "image/bmp", avif: "image/avif" };
+function naturalCmp(a, b) { return a.localeCompare(b, "ja", { numeric: true, sensitivity: "base" }); }
+const Zip = {
+  async entries(file) {
+    const size = file.size, tailLen = Math.min(size, 65557);
+    const tail = new DataView(await file.slice(size - tailLen).arrayBuffer());
+    let eocd = -1;
+    for (let i = tailLen - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) throw new Error("zipファイルとして読めませんでした");
+    let count = tail.getUint16(eocd + 10, true), cdSize = tail.getUint32(eocd + 12, true), cdOff = tail.getUint32(eocd + 16, true);
+    if (cdOff === 0xffffffff || count === 0xffff || cdSize === 0xffffffff) { // ZIP64
+      const loc = eocd - 20;
+      if (loc >= 0 && tail.getUint32(loc, true) === 0x07064b50) {
+        const off = Number(tail.getBigUint64(loc + 8, true));
+        const z = new DataView(await file.slice(off, off + 56).arrayBuffer());
+        count = Number(z.getBigUint64(32, true)); cdSize = Number(z.getBigUint64(40, true)); cdOff = Number(z.getBigUint64(48, true));
+      }
+    }
+    const cd = new DataView(await file.slice(cdOff, cdOff + cdSize).arrayBuffer());
+    const out = []; let p = 0;
+    for (let n = 0; n < count && p + 46 <= cd.byteLength; n++) {
+      if (cd.getUint32(p, true) !== 0x02014b50) break;
+      const flags = cd.getUint16(p + 8, true), method = cd.getUint16(p + 10, true);
+      let csize = cd.getUint32(p + 20, true), usize = cd.getUint32(p + 24, true), off = cd.getUint32(p + 42, true);
+      const nl = cd.getUint16(p + 28, true), xl = cd.getUint16(p + 30, true), cl = cd.getUint16(p + 32, true);
+      const nameBytes = new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nl);
+      if (csize === 0xffffffff || usize === 0xffffffff || off === 0xffffffff) {
+        let q = p + 46 + nl; const end = q + xl;
+        while (q + 4 <= end) {
+          const id = cd.getUint16(q, true), len = cd.getUint16(q + 2, true);
+          if (id === 1) { let r = q + 4;
+            if (usize === 0xffffffff) { usize = Number(cd.getBigUint64(r, true)); r += 8; }
+            if (csize === 0xffffffff) { csize = Number(cd.getBigUint64(r, true)); r += 8; }
+            if (off === 0xffffffff) off = Number(cd.getBigUint64(r, true)); }
+          q += 4 + len;
+        }
+      }
+      out.push({ name: Zip.decodeName(nameBytes, flags & 0x800), method, csize, usize, off, encrypted: !!(flags & 1) });
+      p += 46 + nl + xl + cl;
+    }
+    return out;
+  },
+  decodeName(bytes, utf8flag) {
+    if (utf8flag) return new TextDecoder("utf-8").decode(bytes);
+    try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+    catch (_) { try { return new TextDecoder("shift_jis").decode(bytes); } catch (__) { return new TextDecoder("latin1").decode(bytes); } }
+  },
+  async read(file, e) {
+    const h = new DataView(await file.slice(e.off, e.off + 30).arrayBuffer());
+    if (h.getUint32(0, true) !== 0x04034b50) throw new Error("zipの中身が壊れています");
+    const start = e.off + 30 + h.getUint16(26, true) + h.getUint16(28, true);
+    const blob = file.slice(start, start + e.csize);
+    if (e.method === 0) return blob;
+    if (e.method === 8) {
+      if (typeof DecompressionStream === "undefined") throw new Error("この端末ではzipを開けません");
+      return await new Response(blob.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
+    }
+    throw new Error("対応していない圧縮形式です");
+  },
+};
+async function blobToImageSource(blob, type) {
+  const b = type && !blob.type ? new Blob([blob], { type }) : blob;
+  if (typeof createImageBitmap === "function") { try { return await createImageBitmap(b); } catch (_) {} }
+  const url = URL.createObjectURL(b);
+  try { return await dataUrlToImage(url); } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
 }
-function refsSig() { return P.refs.map(r => r.id).join(","); }
-function renderRefs() {
-  const box = $("#refThumbs"); box.innerHTML = "";
-  P.refs.forEach((r, i) => {
-    const d = document.createElement("div"); d.className = "thumb";
-    d.innerHTML = `<img src="${r.url}" alt=""><button class="x" aria-label="削除">×</button>`;
-    d.querySelector(".x").onclick = () => { P.refs.splice(i, 1); P.analysis = null; renderRefs(); saveSoon(); };
-    box.appendChild(d);
-  });
-  if (P.refs.length < 8) {
-    const a = document.createElement("button"); a.className = "thumb add"; a.textContent = "＋";
-    a.onclick = () => $("#fileRef").click(); box.appendChild(a);
-  }
+function drawScaled(src, max, quality) {
+  const w = src.width, h = src.height, s = Math.min(1, max / Math.max(w, h));
+  const c = document.createElement("canvas"); c.width = Math.max(1, Math.round(w * s)); c.height = Math.max(1, Math.round(h * s));
+  const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height); x.drawImage(src, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", quality);
 }
+async function storeRefImage(blob, name, type) {
+  const src = await blobToImageSource(blob, type);
+  const url = drawScaled(src, 1280, 0.85), thumb = drawScaled(src, 220, 0.7);
+  if (src.close) src.close();
+  const id = Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  await DB.put("ref", id, { url, thumb, name });
+  return { id, name };
+}
+let refBusy = false;
 async function addRefFiles(files) {
-  for (const f of [...files].slice(0, 8 - P.refs.length)) {
-    try { P.refs.push({ id: Math.random().toString(36).slice(2, 10), url: await fileToDataUrl(f) }); }
-    catch (e) { toast("画像を読めませんでした", "ng"); }
+  files = [...files]; if (!files.length) return;
+  if (refBusy) { toast("読み込みの途中です"); return; }
+  refBusy = true; $("#btnAnalyze").disabled = true;
+  const pr = new Prog("#refProg", "ファイルを調べています");
+  const added = []; let bad = 0;
+  try {
+    // 1) 取り込む画像の一覧を作る（zip は中身を名前順に並べる）
+    const items = [];
+    const zips = files.filter(f => /\.zip$/i.test(f.name) || /zip/.test(f.type));
+    const imgs = files.filter(f => !zips.includes(f));
+    for (const [zi, z] of zips.entries()) {
+      pr.set(null, null, `zipを開いています（${z.name}）`, zips.length > 1 ? `${zi + 1}/${zips.length}個目` : "");
+      const ents = (await Zip.entries(z)).filter(e => IMG_EXT.test(e.name) && !/(^|\/)__MACOSX\//.test(e.name) && !/(^|\/)\._/.test(e.name) && e.usize > 0);
+      if (ents.some(e => e.encrypted)) toast("パスワード付きのzipは読めません", "ng");
+      ents.filter(e => !e.encrypted).sort((a, b) => naturalCmp(a.name, b.name)).forEach(e => items.push({ zip: z, e, name: e.name }));
+    }
+    imgs.forEach(f => items.push({ file: f, name: f.name }));
+    if (!items.length) throw new Error(zips.length ? "zipの中に画像が見つかりませんでした" : "画像がありません");
+    // 2) 1枚ずつ縮めて端末に保存
+    const t0 = Date.now();
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const ext = (it.name.match(/\.([a-z0-9]+)$/i) || [])[1] || "";
+      try {
+        const blob = it.zip ? await Zip.read(it.zip, it.e) : it.file;
+        added.push(await storeRefImage(blob, it.name.split("/").pop(), MIME[ext.toLowerCase()]));
+      } catch (e) { bad++; }
+      const p = (i + 1) / items.length, el = (Date.now() - t0) / 1000;
+      pr.set(p, el / (i + 1) * (items.length - i - 1), `画像を読み込んでいます`, `${i + 1} / ${items.length}枚`);
+      if (i % 4 === 3) { P.refs.push(...added.splice(0)); renderRefs(); }
+    }
+    P.refs.push(...added.splice(0));
+    P.analysis = null; server.refId = null; saveSoon(); renderRefs(); renderMake();
+    pr.done(`${items.length - bad}枚を読み込みました`);
+    if (bad) toast(`${bad}枚は読めませんでした`, "ng");
+  } catch (e) {
+    P.refs.push(...added.splice(0)); saveSoon(); renderRefs();
+    pr.fail(e.message); toast(e.message, "ng", 5000);
+  } finally { refBusy = false; $("#btnAnalyze").disabled = false; }
+}
+function refsSig() { return P.refs.map(r => r.id).join(",").slice(-400) + ":" + P.refs.length; }
+const SHOW_THUMBS = 11;
+async function renderRefs() {
+  const box = $("#refThumbs"); box.innerHTML = "";
+  const shown = P.refs.slice(0, P.refs.length > SHOW_THUMBS + 1 ? SHOW_THUMBS : SHOW_THUMBS + 1);
+  for (const [i, r] of shown.entries()) {
+    const d = document.createElement("div"); d.className = "thumb skeleton";
+    d.innerHTML = `<img alt="" style="opacity:0;transition:opacity .25s"><button class="x" aria-label="削除">×</button>`;
+    d.querySelector(".x").onclick = async () => { P.refs.splice(i, 1); DB.del("ref", r.id); P.analysis = null; server.refId = null; saveSoon(); renderRefs(); renderMake(); };
+    box.appendChild(d);
+    DB.get("ref", r.id).then(v => { if (v) { const im = d.querySelector("img"); im.onload = () => { im.style.opacity = 1; d.classList.remove("skeleton"); }; im.src = v.thumb || v.url; } });
   }
-  P.analysis = null; renderRefs(); saveSoon();
+  if (P.refs.length > shown.length) {
+    const m = document.createElement("div"); m.className = "thumb more"; m.textContent = `ほか${P.refs.length - shown.length}枚`; box.appendChild(m);
+  }
+  const a = document.createElement("button"); a.className = "thumb add"; a.textContent = "＋"; a.title = "画像・zipを追加";
+  a.onclick = () => $("#fileRef").click(); box.appendChild(a);
+  $("#refCount").innerHTML = P.refs.length ? `<span>参考画像 <b>${P.refs.length}</b>枚</span><button class="btn small ghost danger" id="btnClearRefs">全部消す</button>` : `<span>画像（jpg・png など）や zip を選べます</span>`;
+  const c = $("#btnClearRefs");
+  if (c) c.onclick = async () => {
+    if (!(await confirmModal(`参考画像 ${P.refs.length}枚を全部消しますか？`, "消す"))) return;
+    P.refs = []; P.analysis = null; server.refId = null; await DB.clear("ref"); saveSoon(); renderRefs(); renderMake();
+  };
+}
+async function refDataUrls(ids) { const out = []; for (const id of ids) { const v = await DB.get("ref", id); out.push(v ? v.url : null); } return out; }
+/** 参考画像をサーバーへ送る（少しずつ送り、送った量と残り時間を出す） */
+async function ensureRef(pr) {
+  if (!P.refs.length) return null;
+  const sig = refsSig();
+  if (server.refId && server.refSig === sig) {
+    if (Date.now() - (server.refAt || 0) < 120000) return server.refId;
+    try { const r = await http("/refs/" + server.refId, null, 15000); if (r.count === P.refs.length) { server.refAt = Date.now(); return server.refId; } } catch (e) { if (e.net) throw e; }
+  }
+  const own = !pr; if (own) pr = new Prog("#planProg", "参考画像を送っています");
+  const { ref_id } = await http("/refs/new", {}, 30000);
+  // 送る量の見積もり
+  const sizes = []; for (const r of P.refs) { const v = await DB.get("ref", r.id); sizes.push(v ? v.url.length : 0); }
+  const total = sizes.reduce((a, b) => a + b, 0) || 1; let sent = 0; const t0 = Date.now();
+  let i = 0;
+  while (i < P.refs.length) {
+    const batch = []; let bytes = 0;
+    while (i < P.refs.length && (batch.length === 0 || (bytes + sizes[i] < 3.5e6 && batch.length < 12))) { batch.push(P.refs[i]); bytes += sizes[i]; i++; }
+    const urls = await refDataUrls(batch.map(r => r.id));
+    await xhrPost(`/refs/${ref_id}/add`, { images: urls.filter(Boolean), names: batch.map(r => r.name || "") }, (l, t) => {
+      const done = sent + bytes * (l / t), el = (Date.now() - t0) / 1000;
+      pr.set(done / total, done > 0 ? el / done * (total - done) : null, "参考画像を送っています", `${i} / ${P.refs.length}枚`);
+    });
+    sent += bytes;
+  }
+  server.refId = ref_id; server.refSig = sig; server.refAt = Date.now();
+  if (own) pr.done("送りました");
+  return ref_id;
+}
+
+/* ---------------- 参考画像の読み込み（解析） ---------------- */
+async function analyzeRefs(target = "#anaProg") {
+  if (!P.refs.length) { toast("参考画像がありません", "ng"); return null; }
+  if (!server.ok) { toast("先に Colab とつないでください", "ng"); showView("conn"); return null; }
+  const btn = $("#btnAnalyze"); btn.disabled = true; keepAwake(true);
+  const up = new Prog(target, "参考画像を送っています");
+  let pr = null;
+  try {
+    const rid = await ensureRef(up); up.done("送りました");
+    pr = new Prog(target, P.readStory ? "漫画を読み込んでいます" : "画風を調べています");
+    const r = await http("/analyze", { ref_id: rid, notes: P.notes, read_story: !!P.readStory }, 60000);
+    const res = await waitJob(r.job_id, jobToProg(pr));
+    P.analysis = res; P.refsSig = refsSig(); saveSoon();
+    pr.done("読み込みました");
+    renderAnalysis(); renderMake();
+    toast(res.story ? "画風と話の流れを読み込みました" : "画風を読み込みました", "ok");
+    return res;
+  } catch (e) {
+    (pr || up).fail(e.message); toast(e.message, "ng", 6000);
+    if (e.net) { server.ok = false; renderColab(); }
+    return null;
+  } finally { btn.disabled = false; keepAwake(false); }
+}
+function renderAnalysis() {
+  const a = P.analysis, box = $("#anaResult");
+  if (!a || P.refsSig !== refsSig()) { box.innerHTML = ""; $("#btnAnalyze").textContent = "参考画像を読み込む"; return; }
+  const names = (a.characters || []).map(c => c.name).filter(Boolean).join("、") || "—";
+  const st = a.story;
+  box.innerHTML = `<div class="result"><b>✓ 読み込み済み</b>（${a.count || P.refs.length}枚）<br>画風：${esc(a.style_ja || "")}<br>人物：${esc(names)}${st ? `<br>話：${esc((st.synopsis || "").slice(0, 120))}${(st.synopsis || "").length > 120 ? "…" : ""}` : ""}</div>`;
+  $("#btnAnalyze").textContent = "読み込み直す";
 }
 
 /* ---------------- 作る画面 ---------------- */
@@ -483,51 +1041,124 @@ function renderMake() {
   const custom = P.fmtChip === "custom";
   $("#customRow").style.display = custom ? "block" : "none";
   $$("#customRow .chip").forEach(c => c.classList.toggle("on", c.dataset.sub === P.format));
-  $("#countInput").value = P.count;
+  $("#countInput").value = P.count; $("#countInput").disabled = !!P.autoName;
+  $("#countRow").style.opacity = P.autoName ? .45 : 1;
   $("#countLabel").textContent = P.format === "yonkoma" ? "本数" : "ページ数";
-  $("#countHint").textContent = P.format === "yonkoma" ? `（4コマ × ${P.count}本 = ${P.count * 4}コマ）` : `（目安 ${P.count * 4}〜${P.count * 5}コマ）`;
+  $("#countHint").textContent = P.autoName ? "（おまかせ）" : P.format === "yonkoma" ? `（4コマ × ${P.count}本 = ${P.count * 4}コマ）` : `（目安 ${P.count * 4}〜${P.count * 5}コマ）`;
+  $$("#nameChips .chip").forEach(c => c.classList.toggle("on", (c.dataset.auto === "1") === !!P.autoName));
+  const story = P.analysis && P.analysis.story;
+  $("#nameHint").textContent = P.autoName
+    ? (story ? "読み込んだ漫画の演出（1ページのコマ数・テンポ・セリフ量）に合わせて、長さとコマ割りを決めます。" : `話に合わせて${P.format === "yonkoma" ? "本数" : "ページ数"}とコマ割りを決めます。「話の流れも読む」で漫画を読み込むと、その演出にも合わせます。`)
+    : "";
   $$("#modeChips .chip").forEach(c => c.classList.toggle("on", c.dataset.mode === P.mode));
   $$("#colorChips .chip").forEach(c => c.classList.toggle("on", c.dataset.color === P.color));
+  $$("#readChips .chip").forEach(c => c.classList.toggle("on", (c.dataset.read === "1") === !!P.readStory));
+  $("#readHint").textContent = P.readStory ? "漫画のページを順番に読んで、話・人物・演出もつかみます（「同じ話を別キャラで」「続きを予想」に使います）。枚数が多いと時間がかかります。" : "";
   $("#strength").value = P.strength; $("#strengthVal").textContent = Number(P.strength).toFixed(2);
-  $("#synopsis").value = P.synopsis; $("#refNotes").value = P.notes;
+  if (document.activeElement !== $("#synopsis")) $("#synopsis").value = P.synopsis;
+  if (document.activeElement !== $("#refNotes")) $("#refNotes").value = P.notes;
+  if (document.activeElement !== $("#synHintInput")) $("#synHintInput").value = P.synHint || "";
+  $$("#synChips .chip").forEach(c => {
+    c.classList.toggle("on", c.dataset.syn === P.synMode);
+    c.classList.toggle("dim", (c.dataset.syn === "recast" || c.dataset.syn === "sequel") && !story);
+  });
+  $("#synAutoBox").style.display = P.synMode === "manual" ? "none" : "block";
+  $("#synHint").textContent = {
+    manual: "",
+    auto: "登場人物と画風に合うお話を、オチまで考えます。",
+    recast: story ? `「${story.title_guess || "読み込んだ漫画"}」と同じ筋書きで、まったく別のキャラクターが演じる話を作ります。` : "参考画像を「話の流れも読む」で読み込むと使えます。",
+    sequel: story ? `「${story.title_guess || "読み込んだ漫画"}」の続きを予想して作ります。` : "参考画像を「話の流れも読む」で読み込むと使えます。",
+  }[P.synMode] || "";
+  renderAnalysis();
 }
 function chipKey(c) { return c.dataset.fmt === "custom" ? "custom" : c.dataset.fmt + c.dataset.count; }
 
-async function makePlan() {
-  if (!P.synopsis.trim()) { shake($("#synopsis")); toast("あらすじを入れてください", "ng"); return; }
-  if (!server.ok) { toast("先にサーバーに接続してください", "ng"); showView("conn"); return; }
-  if (P.storyboard && !(await confirmModal("今のネームと描いた絵を作り直します。よろしいですか？", "作り直す"))) return;
-  const btn = $("#btnPlan"); btn.disabled = true;
-  const box = $("#planProgress"); box.style.display = "block";
-  const bar = $("#planBar"); const msg = $("#planMsg");
-  const setP = (p, m) => { bar.classList.toggle("indet", p == null); bar.firstElementChild.style.width = p == null ? "" : Math.round(p * 100) + "%"; if (m) msg.textContent = m; };
-  keepAwake(true);
+/** 読み込みが要るなら先にやる */
+async function needAnalysis(target) {
+  if (!P.refs.length) return P.analysis || null;
+  if (P.analysis && P.refsSig === refsSig() && (!P.readStory || P.analysis.story)) return P.analysis;
+  return await analyzeRefs(target);
+}
+
+/* ---------------- あらすじのおまかせ ---------------- */
+async function makeSynopsis() {
+  if (!server.ok) { toast("先に Colab とつないでください", "ng"); showView("conn"); return; }
+  const mode = P.synMode;
+  if ((mode === "recast" || mode === "sequel") && !(P.analysis && P.analysis.story)) {
+    if (!P.refs.length) { toast("漫画の画像（zip など）を参考画像に入れてください", "ng"); return; }
+    P.readStory = true; renderMake();
+  }
+  if (P.synopsis.trim() && !(await confirmModal("今のあらすじを書き換えます。よろしいですか？", "書き換える"))) return;
+  const btn = $("#btnSynopsis"); btn.disabled = true; keepAwake(true);
+  let pr = null;
   try {
-    if (P.refs.length && (!P.analysis || P.refsSig !== refsSig())) {
-      setP(null, "参考画像を細かく観察しています");
-      const r = await http("/analyze", { images: P.refs.map(x => x.url), notes: P.notes }, 120000);
-      const res = await waitJob(r.job_id, j => setP(null, j.message));
-      P.analysis = res; P.refsSig = refsSig(); server.refId = res.ref_id; saveSoon();
-    }
-    const a = P.analysis || {};
-    setP(0, "全体の構成を考えています");
-    const r = await http("/plan", {
-      synopsis: P.synopsis, format: P.format, count: P.count,
-      characters: a.characters || [], style_ja: a.style_ja || "",
+    const a = await needAnalysis("#synProg");
+    if (P.refs.length && !a) return;
+    pr = new Prog("#synProg", "お話を考えています");
+    const r = await http("/synopsis", {
+      mode, hint: P.synHint || "", format: P.format, count: P.autoName ? 0 : P.count,
+      characters: (a && a.characters) || [], style_ja: (a && a.style_ja) || "", story: (a && a.story) || null,
     }, 60000);
-    const sb = await waitJob(r.job_id, j => setP(j.progress, j.message));
+    const res = await waitJob(r.job_id, jobToProg(pr));
+    P.synopsis = res.synopsis || ""; $("#synopsis").value = P.synopsis;
+    $("#synopsis").animate([{ backgroundColor: "rgba(255,122,89,.25)" }, { backgroundColor: "" }], { duration: 900 });
+    // 人物の反映
+    const an = P.analysis || (P.analysis = { characters: [], style_tags: "", style_ja: "", monochrome: true });
+    if (mode === "recast" && res.characters && res.characters.length) {
+      an.origCharacters = an.origCharacters || an.characters; an.characters = res.characters;
+      toast(`新しい人物：${res.characters.map(c => c.name).join("、")}`, "ok", 5000);
+      if (P.mode === "full") { P.mode = "style"; toast("別キャラなので「画風だけ」に切り替えました", "", 4000); }
+    } else if (res.characters) {
+      const have = new Set((an.characters || []).map(c => c.name)); let n = 0;
+      res.characters.forEach(c => { if (c.name && !have.has(c.name) && c.look_tags) { an.characters.push(c); n++; } });
+      if (n) toast(`人物を${n}人追加しました（ネーム画面で直せます）`, "ok");
+    }
+    if (res.title && !P.titleHint) P.titleHint = res.title;
+    saveSoon(); renderMake();
+    pr.done("あらすじができました");
+  } catch (e) {
+    if (pr) pr.fail(e.message); toast(e.message, "ng", 6000);
+    if (e.net) { server.ok = false; renderColab(); }
+  } finally { btn.disabled = false; keepAwake(false); }
+}
+
+/* ---------------- ネームを作る ---------------- */
+async function makePlan() {
+  if (!P.synopsis.trim()) {
+    if (P.synMode !== "manual") { toast("先に「あらすじを作る」を押してください", "ng"); shake($("#btnSynopsis")); return; }
+    shake($("#synopsis")); toast("あらすじを入れてください", "ng"); return;
+  }
+  if (!server.ok) { toast("先に Colab とつないでください", "ng"); showView("conn"); return; }
+  if (P.storyboard && !(await confirmModal("今のネームと描いた絵を作り直します。よろしいですか？", "作り直す"))) return;
+  const btn = $("#btnPlan"); btn.disabled = true; keepAwake(true);
+  let pr = null;
+  try {
+    const a0 = await needAnalysis("#planProg");
+    if (P.refs.length && !a0) return;
+    const a = P.analysis || {};
+    const st = a.story;
+    const direction = P.autoName && st ? [st.direction, st.panels_per_page ? `1ページあたり平均${st.panels_per_page}コマ` : ""].filter(Boolean).join("。") : "";
+    pr = new Prog("#planProg", "全体の構成を考えています");
+    const r = await http("/plan", {
+      synopsis: P.synopsis, format: P.format, count: P.autoName ? 0 : P.count,
+      characters: a.characters || [], style_ja: a.style_ja || "", direction,
+    }, 60000);
+    const sb = await waitJob(r.job_id, jobToProg(pr));
     // 古い絵を消す
     await DB.clear("img"); IMG.clear();
     sb.pages.forEach(pg => pg.panels.forEach(p => { p.img = null; p.seed = null; p.bubbles = []; }));
     P.storyboard = sb; saveSoon();
+    pr.done(`ネームができました（${sb.pages.length}${sb.format === "yonkoma" ? "本" : "ページ"}）`);
     toast("ネームができました", "ok");
     renderStory(); renderManga(); showView("story");
   } catch (e) {
-    toast(e.message, "ng", 5000);
+    if (pr) pr.fail(e.message); toast(e.message, "ng", 5000);
+    if (e.net) { server.ok = false; renderColab(); }
   } finally {
-    btn.disabled = false; box.style.display = "none"; keepAwake(false);
+    btn.disabled = false; keepAwake(false);
   }
 }
+
 
 /* ---------------- ネーム画面 ---------------- */
 const KIND = { speech: "会話", thought: "心の声", shout: "叫び", narration: "ナレ" };
@@ -641,32 +1272,42 @@ function renderChars() {
 }
 
 /* ---------------- コマの描画（サーバー） ---------------- */
-let genAbort = false, generating = false;
+let genAbort = false, generating = false, avgPanelSec = null;
 function isMono() { return P.color === "mono" ? true : P.color === "color" ? false : (P.analysis ? P.analysis.monochrome !== false : true); }
-async function ensureRef() {
-  if (!P.refs.length) return null;
-  if (server.refId) return server.refId;
-  const r = await http("/refs", { images: P.refs.map(x => x.url) }, 120000);
-  server.refId = r.ref_id; return server.refId;
+/** 1コマ描く。進み具合のあるジョブ版を使い、古いサーバーなら待つだけの版にする */
+async function drawOne(body, onJob) {
+  if (!server.noPanelJob) {
+    try {
+      const r = await http("/panel_job", body, 60000);
+      onJob({ progress: 0, eta: r.estimate, message: "順番を待っています" });
+      return await waitJob(r.job_id, onJob, 900);
+    } catch (e) { if (e.status !== 404 && e.status !== 405) throw e; server.noPanelJob = true; }
+  }
+  const est = (server.info && server.info.est && server.info.est.panel) || avgPanelSec || 30;
+  onJob({ progress: null, eta: est, message: "描いています" });
+  return await http("/panel", body, 240000);
 }
+function panelLabel(pi, ci) { return `${pi + 1}${P.storyboard.format === "yonkoma" ? "本目" : "ページ"}・${ci + 1}コマ目`; }
 async function drawPanels(list, force = false) {
   if (generating) { toast("描いている途中です"); return; }
-  if (!server.ok) { toast("先にサーバーに接続してください", "ng"); showView("conn"); return; }
+  if (!server.ok) { toast("先に Colab とつないでください", "ng"); showView("conn"); return; }
   const sb = P.storyboard; if (!sb) return;
   const todo = list || [];
   if (!list) sb.pages.forEach((pg, pi) => pg.panels.forEach((p, ci) => { if (!p.img) todo.push([pi, ci]); }));
   if (!todo.length) { toast("すべてのコマが描けています", "ok"); return; }
   generating = true; genAbort = false; keepAwake(true);
-  $("#btnGen").disabled = true; $("#btnStop").style.display = ""; $("#genInfo").style.display = "block";
-  const bar = $("#genBar").firstElementChild; const msg = $("#genMsg");
-  let done = 0; const t0 = Date.now();
-  const update = () => {
-    bar.style.width = Math.round(done / todo.length * 100) + "%";
-    let eta = "";
-    if (done > 0) { const sec = (Date.now() - t0) / 1000 / done * (todo.length - done); eta = sec > 60 ? `あと約${Math.ceil(sec / 60)}分` : `あと約${Math.ceil(sec)}秒`; }
-    msg.textContent = `${done} / ${todo.length} コマ　${eta}`;
+  $("#btnGen").disabled = true; $("#btnStop").style.display = "";
+  $("#genProg").innerHTML = "";
+  const all = new Prog("#genProg", `全体 0 / ${todo.length}コマ`);
+  const cur = new Prog("#genProg", "準備中", { sub: true });
+  let done = 0;
+  const perPanel = () => avgPanelSec || (server.info && server.info.est && server.info.est.panel) || 30;
+  const updAll = (frac, curRem) => {
+    const left = todo.length - done - (frac > 0 ? frac : 0);
+    const eta = (curRem != null ? curRem : perPanel() * (1 - frac)) + perPanel() * Math.max(0, todo.length - done - 1);
+    all.set((done + frac) / todo.length, eta, `全体 ${done} / ${todo.length}コマ`, left > 0 ? `残り${Math.ceil(left)}コマ` : "");
   };
-  update();
+  updAll(0, null);
   try {
     for (const [pi, ci] of todo) {
       if (genAbort) break;
@@ -680,33 +1321,47 @@ async function drawPanels(list, force = false) {
         character_defs: a.characters || [], style_tags: a.style_tags || "", monochrome: isMono(),
         width: rect.w, height: rect.h, seed, mode: P.mode, strength: Number(P.strength),
       };
+      const t0 = Date.now(); cur.t0 = t0; cur.endAt = null;
       let res, tries = 0;
       while (true) {
-        try { body.ref_id = await ensureRef(); res = await http("/panel", body, 180000); break; }
-        catch (e) {
+        try {
+          body.ref_id = await ensureRef(cur);
+          cur.set(0, perPanel(), `${panelLabel(pi, ci)}を描いています`);
+          res = await drawOne(body, j => {
+            const fr = j.progress ?? 0;
+            cur.set(j.progress ?? null, j.eta ?? null, `${panelLabel(pi, ci)}：${j.queue ? `順番待ち（前に${j.queue}件）` : (j.message || "描いています")}`);
+            updAll(Math.min(.99, fr), j.eta ?? null);
+          });
+          break;
+        } catch (e) {
           if (e.status === 409 && tries++ < 1) { server.refId = null; continue; }
           throw e;
         }
       }
+      const sec = (Date.now() - t0) / 1000;
+      avgPanelSec = avgPanelSec == null ? sec : avgPanelSec * 0.6 + sec * 0.4;
       const key = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
       await DB.put("img", key, res.image);
       if (p.img) { DB.del("img", p.img); IMG.delete(p.img); }
       p.img = key; p.seed = res.seed; saveSoon();
-      done++; update();
+      done++; updAll(0, null);
       markPanelBusy(pi, ci, false); refreshPanelThumb(pi, ci); renderPage(pi);
     }
-    if (genAbort) toast("中止しました"); else toast(todo.length > 1 ? "すべてのコマを描きました" : "描きました", "ok");
+    cur.remove();
+    if (genAbort) { all.fail(`中止しました（${done}コマ描けました）`); toast("中止しました"); }
+    else { all.done(todo.length > 1 ? `${todo.length}コマ描けました` : "描けました", 3000); toast(todo.length > 1 ? "すべてのコマを描きました" : "描きました", "ok"); }
   } catch (e) {
-    if (e.net) toast("接続が切れました。Colab をつなぎ直してから「続きを描く」を押してください", "ng", 7000);
+    cur.remove(); all.fail(e.net ? "接続が切れました" : e.message);
+    if (e.net) toast("接続が切れました。Colab がまた動き出したら「続きを描く」を押してください", "ng", 7000);
     else toast(e.message, "ng", 6000);
-    if (e.net) { server.ok = false; setDot(""); }
+    if (e.net) { server.ok = false; renderColab(); pollDrive(true); }
   } finally {
     generating = false; keepAwake(false);
     $$(".panel-item.busy").forEach(x => x.classList.remove("busy"));
+    $$(".pthumb.skeleton").forEach(x => x.classList.remove("skeleton"));
     $("#btnGen").disabled = false; $("#btnStop").style.display = "none";
     const left = sb.pages.reduce((n, pg) => n + pg.panels.filter(p => !p.img).length, 0);
     $("#btnGen").textContent = left ? (left < sb.pages.reduce((n, pg) => n + pg.panels.length, 0) ? "続きを描く" : "全部のコマを描く") : "すべて描けました（描き直しは各コマから）";
-    setTimeout(() => { $("#genInfo").style.display = "none"; }, 2500);
     renderStoryCounts(); renderManga();
   }
 }
@@ -947,22 +1602,112 @@ function drawSfx(ctx, text, r) {
 const pageCanvases = [];
 let mangaTimer = null;
 function scheduleMangaRender() { clearTimeout(mangaTimer); mangaTimer = setTimeout(() => { if (P.storyboard) P.storyboard.pages.forEach((_, i) => renderPage(i)); }, 500); }
+function mangaCounts() {
+  const sb = P.storyboard; if (!sb) return { pages: 0, all: 0, drawn: 0 };
+  let all = 0, drawn = 0; sb.pages.forEach(pg => pg.panels.forEach(p => { all++; if (p.img) drawn++; }));
+  return { pages: sb.pages.length, all, drawn };
+}
+function unitName() { return P.storyboard && P.storyboard.format === "yonkoma" ? "本" : "ページ"; }
 function renderManga() {
   const sb = P.storyboard; const has = !!sb;
   $("#mangaEmpty").style.display = has ? "none" : "block"; $("#mangaBody").style.display = has ? "block" : "none";
   const box = $("#pagesView"); box.innerHTML = ""; pageCanvases.length = 0;
   if (!sb) return;
+  const c0 = mangaCounts();
+  $("#mangaInfo").textContent = `${c0.pages}${unitName()}・${c0.all}コマ（描けたのは${c0.drawn}コマ）`;
   sb.pages.forEach((_, pi) => {
     const wrap = document.createElement("div"); wrap.className = "page-wrap";
     const c = document.createElement("canvas"); const { w, h } = pageSize(pi); c.width = w; c.height = h;
     wrap.appendChild(c); box.appendChild(wrap);
     const bar = document.createElement("div"); bar.className = "page-bar";
-    bar.innerHTML = `<span class="mini grow">${pi + 1}${sb.format === "yonkoma" ? "本目" : "ページ"}</span><button class="btn small">このページを保存</button>`;
-    bar.querySelector("button").onclick = () => savePage(pi);
+    bar.innerHTML = `<span class="mini grow">${pi + 1}${sb.format === "yonkoma" ? "本目" : "ページ"}</span><button class="btn small" data-a="read">ここから読む</button><button class="btn small" data-a="save">この1枚を保存</button>`;
+    bar.querySelector('[data-a="read"]').onclick = () => openReader(pi);
+    bar.querySelector('[data-a="save"]').onclick = e => savePage(pi, e.currentTarget);
     box.appendChild(bar);
     pageCanvases[pi] = { canvas: c, bubbles: [] };
     attachDrag(c, pi);
     renderPage(pi);
+  });
+}
+
+/* ---------------- アプリ内で読む（全画面ビューア） ---------------- */
+const Reader = { pi: 0, urls: new Map(), zoom: false };
+async function readerUrl(pi) {
+  if (Reader.urls.has(pi)) return Reader.urls.get(pi);
+  const pr = (async () => {
+    const { w, h } = pageSize(pi); const c = document.createElement("canvas"); c.width = w; c.height = h;
+    await drawPage(c.getContext("2d"), pi);
+    const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.92));
+    return URL.createObjectURL(blob);
+  })();
+  Reader.urls.set(pi, pr); return pr;
+}
+function clearReaderCache() { Reader.urls.forEach(p => p.then(u => URL.revokeObjectURL(u))); Reader.urls.clear(); }
+async function openReader(pi = 0) {
+  if (!P.storyboard) return;
+  clearReaderCache();
+  const r = $("#reader"); r.classList.add("show"); document.body.style.overflow = "hidden";
+  history.pushState({ reader: true }, ""); Reader.open = true;
+  await readerGo(pi, 0);
+}
+function closeReader(fromPop) {
+  if (!Reader.open) return; Reader.open = false;
+  $("#reader").classList.remove("show"); document.body.style.overflow = "";
+  setReaderZoom(false);
+  if (!fromPop) history.back();
+  setTimeout(clearReaderCache, 400);
+}
+window.addEventListener("popstate", () => { if (Reader.open) closeReader(true); });
+/** dir: 1 = 次へ（右から左へ読む漫画なので、ページは右へ送り出す）、-1 = 前へ */
+async function readerGo(pi, dir) {
+  const n = P.storyboard.pages.length;
+  if (pi < 0) { toast("最初のページです"); return; }
+  if (pi >= n) { toast("最後のページです"); return; }
+  Reader.pi = pi; setReaderZoom(false);
+  $("#rdCount").textContent = `${pi + 1} / ${n}`;
+  $("#rdBar").firstElementChild.style.width = ((pi + 1) / n * 100) + "%";
+  const img = $("#rdImg"); const sk = $("#rdSkel");
+  if (!Reader.urls.has(pi)) { img.style.opacity = 0; sk.style.display = "block"; }
+  const url = await readerUrl(pi);
+  if (Reader.pi !== pi) return;
+  sk.style.display = "none"; img.src = url; img.style.opacity = 1;
+  if (dir) img.animate([{ transform: `translateX(${dir > 0 ? "-40%" : "40%"})`, opacity: 0 }, { transform: "none", opacity: 1 }], { duration: 260, easing: "cubic-bezier(.2,.8,.2,1)" });
+  // 前後を先に作っておく
+  if (pi + 1 < n) readerUrl(pi + 1); if (pi > 0) readerUrl(pi - 1);
+}
+function setReaderZoom(on) {
+  Reader.zoom = on; $("#reader").classList.toggle("zoom", on);
+  const st = $("#rdStage"); if (on) { st.scrollLeft = (st.scrollWidth - st.clientWidth) / 2; st.scrollTop = 0; }
+}
+function bindReader() {
+  const st = $("#rdStage"); let sx = 0, sy = 0, t0 = 0, lastTap = 0, tapTimer = null;
+  st.addEventListener("pointerdown", e => { sx = e.clientX; sy = e.clientY; t0 = Date.now(); });
+  st.addEventListener("pointerup", e => {
+    const dx = e.clientX - sx, dy = e.clientY - sy;
+    if (!Reader.zoom && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.3) { // スワイプ：右へ払う＝次（右から左へ読む）
+      readerGo(Reader.pi + (dx > 0 ? 1 : -1), dx > 0 ? 1 : -1); return;
+    }
+    if (Math.abs(dx) + Math.abs(dy) > 12 || Date.now() - t0 > 400) return;
+    const now = Date.now();
+    if (now - lastTap < 300) { clearTimeout(tapTimer); lastTap = 0; setReaderZoom(!Reader.zoom); return; } // ダブルタップで拡大
+    lastTap = now;
+    const x = e.clientX / window.innerWidth;
+    tapTimer = setTimeout(() => {
+      if (Reader.zoom) return;
+      if (x < 0.33) readerGo(Reader.pi + 1, 1);       // 左をタップ＝次
+      else if (x > 0.67) readerGo(Reader.pi - 1, -1); // 右をタップ＝前
+      else $("#reader").classList.toggle("ui-off");
+    }, 260);
+  });
+  $("#rdClose").onclick = () => closeReader();
+  $("#rdNext").onclick = () => readerGo(Reader.pi + 1, 1);
+  $("#rdPrev").onclick = () => readerGo(Reader.pi - 1, -1);
+  $("#rdSave").onclick = e => savePage(Reader.pi, e.currentTarget);
+  document.addEventListener("keydown", e => {
+    if (!Reader.open) return;
+    if (e.key === "Escape") closeReader();
+    if (e.key === "ArrowLeft") readerGo(Reader.pi + 1, 1);
+    if (e.key === "ArrowRight") readerGo(Reader.pi - 1, -1);
   });
 }
 async function renderPage(pi, opts) {
@@ -1018,41 +1763,127 @@ function panelSheet(pi, ci) {
   };
 }
 
-/* ---------------- 保存（端末のダウンロード） ---------------- */
-async function pageDataUrl(pi) {
+/* ---------------- 保存（このスマホの「ダウンロード/MangaMaker」。インターネットには保存しない） ---------------- */
+async function pageBlob(pi) {
   const { w, h } = pageSize(pi); const c = document.createElement("canvas"); c.width = w; c.height = h;
-  await drawPage(c.getContext("2d"), pi); return c.toDataURL("image/png");
+  await drawPage(c.getContext("2d"), pi);
+  return await new Promise(r => c.toBlob(r, "image/png"));
 }
 function safeName(s) { return (s || "manga").replace(/[\\/:*?"<>|\s]+/g, "_").slice(0, 40); }
-async function saveDataUrl(url, name) {
-  if (Bridge && Bridge.saveImage) {
-    const r = Bridge.saveImage(url.split(",")[1], name);
-    if (r && r !== "ok") throw new Error(r);
+function pageFileName(pi) { return `${safeName(P.storyboard.title)}_${String(pi + 1).padStart(2, "0")}.png`; }
+function blobToB64(blob) {
+  return new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(",")[1] || ""); fr.onerror = () => rej(fr.error); fr.readAsDataURL(blob); });
+}
+/** Blob を端末に保存する。アプリでは少しずつ書き、ブラウザではダウンロードにする */
+async function saveBlob(blob, name, mime, onProg) {
+  if (Bridge && Bridge.fileOpen) {
+    const id = Bridge.fileOpen(name, mime);
+    if (!id || id.startsWith("ERR:")) throw new Error((id || "ERR:").slice(4) || "保存先を作れませんでした");
+    const CH = 1536 * 1024; let ok = false;
+    try {
+      for (let o = 0; o < blob.size; o += CH) {
+        const r = Bridge.fileWrite(id, await blobToB64(blob.slice(o, o + CH)));
+        if (r !== "ok") throw new Error(r);
+        onProg && onProg(Math.min(1, (o + CH) / blob.size));
+        await sleep(0);
+      }
+      ok = true;
+    } finally {
+      const r = Bridge.fileClose(id, ok);
+      if (ok && r !== "ok") throw new Error(r);
+    }
     return;
   }
+  if (Bridge && Bridge.saveImage && mime === "image/png") {
+    const r = Bridge.saveImage(await blobToB64(blob), name); if (r && r !== "ok") throw new Error(r); return;
+  }
+  const url = URL.createObjectURL(blob);
   const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
-async function savePage(pi) {
+const SAVED_WHERE = () => Bridge ? "スマホの「ダウンロード/MangaMaker」" : "ダウンロード";
+function savedToast(text) {
+  toast(text, "ok", 4000);
+}
+async function savePage(pi, btn) {
+  if (btn) { btn.disabled = true; var old = btn.textContent; btn.textContent = "保存中…"; }
   try {
-    const name = `${safeName(P.storyboard.title)}_${String(pi + 1).padStart(2, "0")}.png`;
-    await saveDataUrl(await pageDataUrl(pi), name);
-    toast(Bridge ? `ダウンロード/MangaMaker に保存しました` : "保存しました", "ok");
-  } catch (e) { toast("保存できませんでした：" + e.message, "ng"); }
+    const name = pageFileName(pi);
+    await saveBlob(await pageBlob(pi), name, "image/png");
+    savedToast(`${SAVED_WHERE()}に保存しました（${name}）`);
+    if (btn) { btn.textContent = "保存しました ✓"; btn.animate([{ transform: "scale(1)" }, { transform: "scale(1.08)" }, { transform: "scale(1)" }], { duration: 400 }); }
+  } catch (e) { toast("保存できませんでした：" + e.message, "ng"); if (btn) btn.textContent = old; }
+  finally { if (btn) setTimeout(() => { btn.disabled = false; btn.textContent = old; }, 2000); }
 }
+async function confirmMissing() {
+  const c = mangaCounts(), missing = c.all - c.drawn;
+  return !missing || await confirmModal(`まだ描いていないコマが ${missing} 個あります。このまま保存しますか？`, "保存する");
+}
+let saving = false;
 async function saveAll() {
-  const sb = P.storyboard; if (!sb) return;
-  const missing = sb.pages.reduce((n, pg) => n + pg.panels.filter(p => !p.img).length, 0);
-  if (missing && !(await confirmModal(`まだ描いていないコマが ${missing} 個あります。このまま保存しますか？`, "保存する"))) return;
-  const btn = $("#btnSaveAll"); btn.disabled = true;
+  const sb = P.storyboard; if (!sb || saving) return;
+  if (!(await confirmMissing())) return;
+  saving = true; $("#btnSaveAll").disabled = $("#btnZip").disabled = true;
+  const pr = new Prog("#saveProg", "1枚ずつ保存しています");
   try {
     for (let i = 0; i < sb.pages.length; i++) {
-      btn.textContent = `保存中… ${i + 1}/${sb.pages.length}`;
-      await saveDataUrl(await pageDataUrl(i), `${safeName(sb.title)}_${String(i + 1).padStart(2, "0")}.png`);
-      await sleep(150);
+      pr.set(i / sb.pages.length, null, "1枚ずつ保存しています", `${i + 1} / ${sb.pages.length}枚`);
+      await saveBlob(await pageBlob(i), pageFileName(i), "image/png");
     }
-    toast(`${sb.pages.length}ページを${Bridge ? "ダウンロード/MangaMaker に" : ""}保存しました`, "ok");
-  } catch (e) { toast("保存できませんでした：" + e.message, "ng"); }
-  finally { btn.disabled = false; btn.textContent = "全ページを保存"; }
+    pr.done(`${sb.pages.length}枚を保存しました`, 4000);
+    savedToast(`${sb.pages.length}枚を${SAVED_WHERE()}に保存しました`);
+  } catch (e) { pr.fail("保存できませんでした：" + e.message); toast("保存できませんでした：" + e.message, "ng"); }
+  finally { saving = false; $("#btnSaveAll").disabled = $("#btnZip").disabled = false; }
+}
+
+/* ---- zip を作る（圧縮なし。PNGはもともと圧縮済みなので小さくはならない） ---- */
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(u8, crc = 0) { crc = ~crc >>> 0; for (let i = 0; i < u8.length; i++) crc = CRC_TABLE[(crc ^ u8[i]) & 0xff] ^ (crc >>> 8); return ~crc >>> 0; }
+function dosTime(d) {
+  return { time: (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1),
+           date: ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate() };
+}
+function makeZip(files) { // files: [{name, data: Uint8Array}]
+  const enc = new TextEncoder(), parts = [], central = []; let off = 0; const { time, date } = dosTime(new Date());
+  for (const f of files) {
+    const nm = enc.encode(f.name), crc = crc32(f.data), size = f.data.length;
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x800, true); h.setUint16(8, 0, true);
+    h.setUint16(10, time, true); h.setUint16(12, date, true); h.setUint32(14, crc, true); h.setUint32(18, size, true); h.setUint32(22, size, true);
+    h.setUint16(26, nm.length, true); h.setUint16(28, 0, true);
+    parts.push(h.buffer, nm, f.data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x800, true); c.setUint16(10, 0, true);
+    c.setUint16(12, time, true); c.setUint16(14, date, true); c.setUint32(16, crc, true); c.setUint32(20, size, true); c.setUint32(24, size, true);
+    c.setUint16(28, nm.length, true); c.setUint32(42, off, true);
+    central.push(c.buffer, nm);
+    off += 30 + nm.length + size;
+  }
+  const cdSize = central.reduce((n, b) => n + b.byteLength, 0);
+  const e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+  e.setUint32(12, cdSize, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...central, e.buffer], { type: "application/zip" });
+}
+async function saveZip() {
+  const sb = P.storyboard; if (!sb || saving) return;
+  if (!(await confirmMissing())) return;
+  saving = true; $("#btnSaveAll").disabled = $("#btnZip").disabled = true; keepAwake(true);
+  const pr = new Prog("#saveProg", "zipを作っています");
+  try {
+    const files = [];
+    for (let i = 0; i < sb.pages.length; i++) {
+      pr.set(i / sb.pages.length * 0.8, null, "ページを仕上げています", `${i + 1} / ${sb.pages.length}枚`);
+      files.push({ name: pageFileName(i), data: new Uint8Array(await (await pageBlob(i)).arrayBuffer()) });
+    }
+    pr.set(0.8, null, "zipにまとめています", "");
+    const zip = makeZip(files);
+    const name = `${safeName(sb.title)}.zip`;
+    await saveBlob(zip, name, "application/zip", f => pr.set(0.8 + f * 0.2, null, "スマホに書き込んでいます", `${(zip.size / 1048576).toFixed(1)}MB`));
+    pr.done(`${name} を保存しました`, 5000);
+    savedToast(`${SAVED_WHERE()}に ${name}（${sb.pages.length}枚）を保存しました`);
+  } catch (e) { pr.fail("保存できませんでした：" + e.message); toast("保存できませんでした：" + e.message, "ng"); }
+  finally { saving = false; $("#btnSaveAll").disabled = $("#btnZip").disabled = false; keepAwake(false); }
 }
 function keepAwake(on) { try { Bridge && Bridge.keepScreenOn && Bridge.keepScreenOn(!!on); } catch (_) {} }
 
@@ -1060,31 +1891,60 @@ function keepAwake(on) { try { Bridge && Bridge.keepScreenOn && Bridge.keepScree
    デモモード（サーバーなし）
    ===================================================================== */
 const Demo = {
-  jobs: {},
+  jobs: {}, refs: {},
   async call(path, body) {
     await sleep(150);
-    if (path === "/health") return { ok: true, loading: false, message: "準備完了", gpu: "デモ（GPUなし）", mock: true, profile: null };
-    if (path === "/refs") return { ref_id: "demo" };
-    if (path === "/analyze") return this.job(async j => { j.message = "参考画像を観察しています"; await sleep(1200);
-      return { ref_id: "demo", monochrome: true, style_ja: "（デモ）太めの線と網点トーンの白黒漫画の画風。", style_tags: "thick lineart, screentone",
-        characters: [{ name: "ミナ", gender_tag: "1girl", look_ja: "黒髪ボブ・セーラー服", look_tags: "black hair, bob cut, serafuku" }] }; });
+    if (path === "/health") return { ok: true, loading: false, message: "準備完了", gpu: "デモ（GPUなし）", mock: true, profile: null, est: { panel: 3, tok: 50 }, queue: 0 };
+    if (path === "/refs") { const id = "demo" + Date.now(); this.refs[id] = (body.images || []).length; return { ref_id: id, count: this.refs[id] }; }
+    if (path === "/refs/new") { const id = "demo" + Date.now(); this.refs[id] = 0; return { ref_id: id }; }
+    let m = path.match(/^\/refs\/([^/]+)$/);
+    if (m) { if (!(m[1] in this.refs)) { const e = new Error("参考画像が見つかりません"); e.status = 409; throw e; } return { ref_id: m[1], count: this.refs[m[1]] }; }
+    if (path === "/analyze") { const n = this.refs[body.ref_id] || 0; return this.job(async j => {
+      await this.steps(j, 6, i => `画風を調べています（${Math.min(n, (i + 1) * 4)}/${n}枚）`, 0.4);
+      if (body.read_story) await this.steps(j, 8, i => `漫画を読んでいます（${i + 1}/8）`, 0.4, 0.4);
+      return { ref_id: body.ref_id, count: n, monochrome: true, style_ja: "（デモ）太めの線と網点トーンの白黒漫画の画風。", style_tags: "thick lineart, screentone",
+        characters: [{ name: "ミナ", role: "主人公", gender_tag: "1girl", look_ja: "黒髪ボブ・セーラー服", look_tags: "black hair, bob cut, serafuku" },
+                     { name: "ソラ", role: "幼なじみ", gender_tag: "1boy", look_ja: "短い茶髪・学ラン", look_tags: "short brown hair, gakuran" }],
+        story: body.read_story ? { title_guess: "デモ物語", synopsis: "ミナは転校生のソラと学園の七不思議を調べ始める。最後の不思議は「時計塔の鐘」だった。", characters: [{ name: "ミナ", role: "主人公", look_ja: "黒髪ボブ" }],
+          ending: "鐘の謎は解けないまま終わる", open_threads: ["時計塔の鐘の正体"], direction: "1ページ4〜5コマ、会話多め、最後のコマで引き", panels_per_page: 4.5 } : null }; }); }
+    if (path === "/synopsis") return this.job(async j => {
+      await this.steps(j, 6, () => "お話を考えています", 0.35);
+      const recast = body.mode === "recast";
+      return { title: recast ? "別キャラ版" : body.mode === "sequel" ? "デモ物語・続き" : "おまかせ話",
+        synopsis: body.mode === "sequel" ? "時計塔の鐘が真夜中に鳴った。ミナとソラは塔に忍び込み、鐘の中に古い手紙を見つける。手紙には十年前の約束が書かれていた。" :
+          recast ? "猫のタマと犬のポチが、町の七不思議を調べ始める。最後の不思議は時計塔の鐘だった。" : "ミナは雨の日に傘を忘れた。ソラが傘を差し出すが、それは穴だらけだった。二人で笑いながら走って帰る。",
+        characters: recast ? [{ name: "タマ", role: "主人公", gender_tag: "1girl", look_ja: "猫耳の少女", look_tags: "cat ears, 1girl" }, { name: "ポチ", role: "相棒", gender_tag: "1boy", look_ja: "犬耳の少年", look_tags: "dog ears, 1boy" }] : [] };
+    });
     if (path === "/plan") return this.job(async j => this.plan(body, j));
     if (path.startsWith("/job/")) { const j = this.jobs[path.slice(5)]; return { ...j }; }
     if (path === "/panel") { await sleep(500); return { image: this.panel(body), seed: body.seed, width: body.width, height: body.height }; }
+    if (path === "/panel_job") return { ...this.job(async j => { await this.steps(j, 10, i => `描いています（${(i + 1) * 3}/30）`, 0.25); return { image: this.panel(body), seed: body.seed, width: body.width, height: body.height }; }), estimate: 2.5 };
     throw new Error("デモでは使えません");
   },
+  async upload(path, body, onUp) {
+    const m = path.match(/^\/refs\/([^/]+)\/add$/);
+    for (let i = 1; i <= 5; i++) { await sleep(80); onUp && onUp(i, 5); }
+    if (m) { this.refs[m[1]] = (this.refs[m[1]] || 0) + (body.images || []).length; return { ref_id: m[1], count: this.refs[m[1]] }; }
+    return this.call(path, body);
+  },
+  async steps(j, n, msg, sec, base = 0, span = null) {
+    span = span ?? (1 - base);
+    for (let i = 0; i < n; i++) { j.message = msg(i); j.progress = base + span * i / n; j.eta = (n - i) * sec + (1 - base - span) * 4; await sleep(sec * 1000); }
+  },
   job(fn) {
-    const id = Math.random().toString(36).slice(2); const j = { id, status: "running", progress: 0, message: "" };
-    this.jobs[id] = j; fn(j).then(r => { j.result = r; j.status = "done"; j.progress = 1; }).catch(e => { j.status = "error"; j.error = e.message; });
+    const id = Math.random().toString(36).slice(2); const j = { id, status: "running", progress: 0, eta: null, message: "" };
+    this.jobs[id] = j; fn(j).then(r => { j.result = r; j.status = "done"; j.progress = 1; j.eta = 0; }).catch(e => { j.status = "error"; j.error = e.message; });
     return { job_id: id, ref_id: "demo" };
   },
   async plan(body, j) {
     const ss = body.synopsis.split(/[。！？!?\n]/).map(s => s.trim()).filter(Boolean);
-    const names = (body.characters || []).map(c => c.name); if (!names.length) names.push("ミナ");
+    const names = (body.characters || []).map(c => c.name).filter(Boolean); if (!names.length) names.push("ミナ");
     const yon = body.format === "yonkoma"; const pages = []; let k = 0;
+    const count = body.count || (yon ? Math.max(1, Math.ceil(ss.length / 4)) : Math.max(2, Math.ceil(ss.length / 2)));
     const kinds = ["speech", "thought", "speech", "shout", "narration"];
-    for (let i = 0; i < body.count; i++) {
-      j.progress = i / body.count; j.message = `${i + 1}/${body.count}${yon ? "本" : "ページ"}目のネームを作っています`; await sleep(250);
+    j.message = "全体の構成を考えています"; j.eta = count * 0.25 + 0.6; await sleep(600);
+    for (let i = 0; i < count; i++) {
+      j.progress = 0.2 + 0.8 * i / count; j.eta = (count - i) * 0.25; j.message = `${i + 1}/${count}${yon ? "本" : "ページ"}目のネームを作っています`; await sleep(250);
       const n = yon ? 4 : [4, 5, 3, 6, 5][i % 5]; const panels = [];
       for (let c = 0; c < n; c++) {
         const s = ss[k++ % Math.max(ss.length, 1)] || "物語が進む";
@@ -1115,14 +1975,25 @@ function showView(v) {
   $$("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.v === v));
   window.scrollTo({ top: 0 });
   if (v === "manga") renderManga();
+  if (v === "conn") renderColab();
 }
 function bind() {
   $$("#tabs button").forEach(b => b.onclick = () => showView(b.dataset.v));
   $("#btnConnect").onclick = () => { S.demo = false; $("#btnDemo").classList.remove("on"); saveSettings(); connect(); };
   $("#btnPaste").onclick = pasteUrl;
-  $("#btnDemo").onclick = () => { S.demo = !S.demo; $("#btnDemo").classList.toggle("on", S.demo); saveSettings(); server.refId = null; if (S.demo) connect(); else { server.ok = false; setDot(""); $("#connStatus").style.display = "none"; } };
+  $("#btnPasteId").onclick = pasteId;
+  $("#driveId").onchange = e => { const id = parseDriveId(e.target.value); if (id) setDriveId(id); else if (e.target.value.trim()) { shake(e.target); toast("つなぎ番号の形ではありません", "ng"); } };
+  $("#btnOpenColab").onclick = openColab;
+  $("#btnReload").onclick = () => { if (!S.driveId) { $("#linkCard").open = true; shake($("#driveId")); toast("先につなぎ番号を入れてください", "ng"); return; } toast("読み直しています"); pollDrive(true); };
+  $("#btnTest").onclick = () => { if (!S.url && !S.demo) { toast("まだサーバーのアドレスがありません", "ng"); return; } connect(false, true); };
+  $("#btnDemo").onclick = () => {
+    S.demo = !S.demo; $("#btnDemo").classList.toggle("on", S.demo); saveSettings(); server.refId = null; server.ok = false;
+    if (S.demo) connect(); else { $("#connStatus").style.display = "none"; renderColab(); pollDrive(true); }
+  };
   $("#fileRef").onchange = e => { addRefFiles(e.target.files); e.target.value = ""; };
-  $("#refNotes").oninput = e => { P.notes = e.target.value; P.analysis = null; saveSoon(); };
+  $("#refNotes").oninput = e => { P.notes = e.target.value; P.analysis = null; saveSoon(); renderAnalysis(); };
+  $("#btnAnalyze").onclick = () => analyzeRefs();
+  $$("#readChips .chip").forEach(c => c.onclick = () => { P.readStory = c.dataset.read === "1"; if (P.readStory && P.analysis && !P.analysis.story) P.analysis = null; saveSoon(); renderMake(); });
   $$("#fmtChips .chip").forEach(c => c.onclick = () => {
     P.fmtChip = chipKey(c);
     if (c.dataset.fmt !== "custom") { P.format = c.dataset.fmt; P.count = Number(c.dataset.count); }
@@ -1130,34 +2001,70 @@ function bind() {
   });
   $$("#customRow .chip").forEach(c => c.onclick = () => { P.format = c.dataset.sub; if (P.format === "pages" && P.count < 2) P.count = 4; saveSoon(); renderMake(); });
   $("#countInput").oninput = e => { const v = Math.max(1, Math.min(40, parseInt(e.target.value) || 1)); P.count = v; P.fmtChip = "custom"; saveSoon(); renderMake(); };
+  $$("#nameChips .chip").forEach(c => c.onclick = () => { P.autoName = c.dataset.auto === "1"; saveSoon(); renderMake(); });
   $$("#modeChips .chip").forEach(c => c.onclick = () => { P.mode = c.dataset.mode; saveSoon(); renderMake(); });
   $$("#colorChips .chip").forEach(c => c.onclick = () => { P.color = c.dataset.color; saveSoon(); renderMake(); });
+  $$("#synChips .chip").forEach(c => c.onclick = () => {
+    P.synMode = c.dataset.syn;
+    if ((P.synMode === "recast" || P.synMode === "sequel") && !(P.analysis && P.analysis.story)) {
+      toast("参考画像に漫画（zip など）を入れ、「話の流れも読む」で読み込むと使えます", "", 5000);
+      if (!P.readStory) { P.readStory = true; if (P.analysis && !P.analysis.story) P.analysis = null; }
+    }
+    saveSoon(); renderMake();
+  });
+  $("#synHintInput").oninput = e => { P.synHint = e.target.value; saveSoon(); };
+  $("#btnSynopsis").onclick = makeSynopsis;
   $("#strength").oninput = e => { P.strength = Number(e.target.value); $("#strengthVal").textContent = P.strength.toFixed(2); saveSoon(); };
   $("#synopsis").oninput = e => { P.synopsis = e.target.value; saveSoon(); };
   $("#btnPlan").onclick = makePlan;
   $("#sbTitle").oninput = e => { P.storyboard.title = e.target.value; $("#hdrTitle").textContent = e.target.value || "漫画メーカー"; saveSoon(); scheduleMangaRender(); };
   $("#styleTags").oninput = e => { P.analysis.style_tags = e.target.value; saveSoon(); };
-  $("#btnAddChar").onclick = () => { P.analysis.characters = P.analysis.characters || []; P.analysis.characters.push({ name: "", gender_tag: "1girl", look_ja: "", look_tags: "" }); saveSoon(); renderChars(); };
+  $("#btnAddChar").onclick = () => { P.analysis = P.analysis || { characters: [] }; P.analysis.characters = P.analysis.characters || []; P.analysis.characters.push({ name: "", gender_tag: "1girl", look_ja: "", look_tags: "" }); saveSoon(); renderChars(); };
   $("#btnGen").onclick = () => drawPanels(null);
   $("#btnStop").onclick = () => { genAbort = true; $("#btnStop").disabled = true; setTimeout(() => $("#btnStop").disabled = false, 1500); toast("今のコマを描き終えたら止めます"); };
   $("#btnSaveAll").onclick = saveAll;
+  $("#btnZip").onclick = saveZip;
+  $("#btnRead").onclick = () => openReader(0);
+  bindReader();
   $("#btnNew").onclick = async () => {
     if (!(await confirmModal("今の漫画を消して新しく作りますか？<br><span class='mini'>保存していないページは消えます。</span>", "新しく作る"))) return;
-    const keep = { refs: P.refs, analysis: P.analysis, refsSig: P.refsSig, mode: P.mode, strength: P.strength, color: P.color };
+    const keep = { refs: P.refs, analysis: P.analysis, refsSig: P.refsSig, readStory: P.readStory, mode: P.mode, strength: P.strength, color: P.color };
     P = Object.assign(DEFAULT_PROJECT(), keep);
     await DB.clear("img"); IMG.clear(); saveSoon(); renderAll(); showView("make"); toast("新しく作れます（参考画像はそのままです）");
   };
 }
-function renderAll() { renderRefs(); renderMake(); renderStory(); renderManga(); }
+function renderAll() { renderRefs(); renderMake(); renderStory(); renderManga(); renderColab(); }
+/** 古い形式（参考画像を project に直接持っていた）からの引っ越し */
+async function migrateRefs() {
+  let moved = 0;
+  for (const r of P.refs) {
+    if (r.url) {
+      const src = await dataUrlToImage(r.url);
+      const id = r.id || Math.random().toString(36).slice(2, 10);
+      await DB.put("ref", id, { url: r.url, thumb: drawScaled(src, 220, 0.7), name: r.name || "" });
+      r.id = id; delete r.url; moved++;
+    }
+  }
+  if (moved) { P.refsSig = ""; saveSoon(); }
+}
 async function init() {
   await DB.open();
   const saved = await DB.get("kv", "project"); if (saved) P = Object.assign(DEFAULT_PROJECT(), saved);
   const st = await DB.get("kv", "settings"); if (st) S = Object.assign(S, st);
+  await migrateRefs().catch(() => {});
   $("#srvUrl").value = S.url || ""; $("#btnDemo").classList.toggle("on", S.demo);
   bind(); renderAll();
   if (P.storyboard) { const left = P.storyboard.pages.reduce((n, pg) => n + pg.panels.filter(p => !p.img).length, 0); const all = P.storyboard.pages.reduce((n, pg) => n + pg.panels.length, 0); if (left && left < all) $("#btnGen").textContent = "続きを描く"; }
-  if (S.demo || S.url) { connect(true); showView(P.storyboard ? "story" : "make"); }
-  else showView("conn");
+  // アプリのリンク（mangamaker://connect?id=…）で開かれたとき
+  let link = null; try { link = Bridge && Bridge.takeDeepLink ? Bridge.takeDeepLink() : null; } catch (_) {}
+  if (!link) { const q = new URLSearchParams(location.search).get("id"); if (q) link = "?id=" + q; }
+  if (link) window.onDeepLink(link);
+  if (S.demo) { connect(true); showView(P.storyboard ? "story" : "make"); }
+  else {
+    if (S.url) connect(true, true);
+    if (S.driveId) pollDrive(true);
+    showView("conn");
+  }
 }
 window.addEventListener("load", init);
 </script>

@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-漫画メーカー Colab サーバー (Google Colab L4 用)
+漫画メーカー Colab サーバー (Google Colab L4 / T4 用)
 
-- 参考画像の解析（Qwen3-VL）
+- 参考画像の解析（Qwen3-VL）。枚数の制限なし。漫画を順に読んで話の流れもつかむ
+- あらすじの自動作成（おまかせ／同じ話を別キャラで／続きを予想）
 - あらすじ → ネーム（コマ割り・構図・セリフ）生成（Qwen3-VL）
 - コマ画像の生成（SDXL アニメ系モデル + IP-Adapter Plus で画風を維持）
+- すべての処理で進み具合と残り時間を返す
 
 環境変数 MANGA_MOCK=1 で GPU なしの動作確認用モードになる。
 """
 import base64
 import io
 import json
+import math
 import os
 import random
 import re
@@ -18,15 +21,16 @@ import threading
 import time
 import traceback
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
+MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
 LLM_ID = os.environ.get("MANGA_LLM_ID", "")
 LLM_BIG = "Qwen/Qwen3-VL-8B-Instruct"
@@ -34,6 +38,7 @@ LLM_SMALL = "Qwen/Qwen3-VL-4B-Instruct"
 VAE_FIX = "madebyollin/sdxl-vae-fp16-fix"
 SD_ID = os.environ.get("MANGA_SD_ID", "cagliostrolab/animagine-xl-4.0")
 IPA_REPO = "h94/IP-Adapter"
+IPA_WEIGHT = "ip-adapter-plus_sdxl_vit-h.safetensors"
 
 # SDXL で扱いやすい解像度（幅, 高さ）
 SDXL_BUCKETS = [
@@ -50,6 +55,16 @@ BASE_NEG = (
 QUALITY = "masterpiece, high score, great score, absurdres"
 MONO_TAGS = "monochrome, greyscale, manga, screentone, lineart, ink"
 
+# 処理時間の目安（実測で置き換わる）。large = L4 など、small = T4 など
+SPEED = {
+    "large": {"tok": 22.0, "img_read": 1.2, "sd_step": 0.42, "sd_over": 2.5, "enc": 0.06,
+              "swap": 12.0, "load_sd": 40.0, "load_ipa": 8.0, "load_llm": 50.0, "to_gpu": 12.0},
+    "small": {"tok": 8.0, "img_read": 3.5, "sd_step": 1.25, "sd_over": 8.0, "enc": 0.2,
+              "swap": 0.0, "load_sd": 45.0, "load_ipa": 8.0, "load_llm": 80.0, "to_gpu": 4.0},
+}
+MOCK_SPEEDS = {"tok": 400.0, "img_read": 0.1, "sd_step": 0.03, "sd_over": 0.2, "enc": 0.01,
+               "swap": 0.5, "load_sd": 1.5, "load_ipa": 0.5, "load_llm": 1.5, "to_gpu": 0.5}
+
 app = FastAPI(title="Manga Maker Server", version=VERSION)
 app.add_middleware(
     CORSMiddleware,
@@ -63,13 +78,25 @@ STATE: Dict[str, Any] = {
     "loading": True,
     "load_message": "準備中",
     "load_error": None,
+    "load_progress": 0.0,
+    "load_eta": None,
     "gpu": None,
     "profile": None,  # "large"（L4など）/ "small"（T4など）
     "default_steps": 28,
+    "started_at": time.time(),
 }
 JOBS: Dict[str, Dict[str, Any]] = {}
-REFS: Dict[str, Dict[str, Any]] = {}  # ref_id -> {"images": [PIL], "embeds": {...}}
+# ref_id -> {"jpegs": [bytes], "names": [str], "embeds": tensor|None, "feats": tensor|None}
+REFS: Dict[str, Dict[str, Any]] = {}
 GPU_LOCK = threading.Lock()
+QUEUE: List[str] = []  # 順番待ちのジョブID
+
+
+def sp(key: str) -> float:
+    """処理時間の目安を返す。"""
+    if MOCK:
+        return MOCK_SPEEDS[key] * MOCK_SPEED
+    return SPEED[STATE.get("profile") or "small"][key]
 
 
 def log(msg: str):
@@ -149,9 +176,250 @@ def extract_json(text: str) -> Any:
     raise ValueError("JSONが途中で切れています")
 
 
+# ---------------------------------------------------------------- 進み具合と残り時間
+TRACKERS: "set[Tracker]" = set()
+TRACKERS_LOCK = threading.Lock()
+
+
+class Tracker:
+    """段階ごとの予想秒数をもとに、全体の進み具合（0〜1）と残り秒数を出す。
+
+    段階の中で細かい進み具合が分かるとき（トークン数・ステップ数）は update() で伝える。
+    分からない段階（モデルの読み込みなど）は timed=True にすると、時間の経過で少しずつ進める。
+    実際にかかった時間で目安を補正するので、使うほど残り時間が正確になる。
+    """
+
+    def __init__(self, emit: Callable[[float, Optional[float], str], None]):
+        self.emit = emit
+        self.stages: List[Dict[str, Any]] = []
+        self.i = -1
+        self.frac = 0.0
+        self.t0 = time.time()
+        self.stage_t0 = time.time()
+        self.msg = ""
+        self.closed = False
+        with TRACKERS_LOCK:
+            TRACKERS.add(self)
+
+    def add(self, key: str, prior: float, timed: bool = False):
+        self.stages.append({"key": key, "prior": max(0.05, float(prior)), "timed": timed})
+        return self
+
+    def set_prior(self, key: str, prior: float):
+        for s in self.stages:
+            if s["key"] == key:
+                s["prior"] = max(0.05, float(prior))
+
+    def remove(self, key: str):
+        idx = [n for n, s in enumerate(self.stages) if s["key"] == key]
+        for n in reversed(idx):
+            if n > self.i:
+                self.stages.pop(n)
+
+    def stage(self, key: str, msg: Optional[str] = None):
+        for n, s in enumerate(self.stages):
+            if s["key"] == key and n >= self.i:
+                self.i = n
+                break
+        self.frac = 0.0
+        self.stage_t0 = time.time()
+        if msg is not None:
+            self.msg = msg
+        self._emit()
+
+    def update(self, frac: float, msg: Optional[str] = None):
+        self.frac = min(1.0, max(0.0, float(frac)))
+        if msg is not None:
+            self.msg = msg
+        self._emit()
+
+    def tick(self):
+        if self.closed or self.i < 0 or self.i >= len(self.stages):
+            return
+        s = self.stages[self.i]
+        if s["timed"]:
+            self.frac = min(0.95, (time.time() - self.stage_t0) / s["prior"])
+        self._emit()
+
+    def close(self, msg: Optional[str] = None):
+        self.closed = True
+        with TRACKERS_LOCK:
+            TRACKERS.discard(self)
+        self.emit(1.0, 0.0, msg if msg is not None else self.msg)
+
+    def numbers(self):
+        total = sum(s["prior"] for s in self.stages) or 1.0
+        done = sum(s["prior"] for s in self.stages[:max(self.i, 0)])
+        if 0 <= self.i < len(self.stages):
+            done += self.stages[self.i]["prior"] * self.frac
+        elapsed = time.time() - self.t0
+        ratio = 1.0
+        if done > 0.5 and elapsed > 3:
+            ratio = min(5.0, max(0.2, elapsed / done))
+        eta = max(0.0, (total - done) * ratio)
+        return min(0.999, done / total), eta
+
+    def _emit(self):
+        if self.closed:
+            return
+        p, eta = self.numbers()
+        try:
+            self.emit(p, eta, self.msg)
+        except Exception:
+            pass
+
+
+def _ticker():
+    while True:
+        time.sleep(1.0)
+        with TRACKERS_LOCK:
+            items = list(TRACKERS)
+        for t in items:
+            try:
+                t.tick()
+            except Exception:
+                pass
+
+
+threading.Thread(target=_ticker, daemon=True).start()
+
+
+class TokenCounter:
+    """言語モデルが書いたトークン数を数える（generate の streamer として使う）。"""
+
+    def __init__(self, cb: Optional[Callable[[int], None]]):
+        self.cb = cb
+        self.n = 0
+        self.first = True
+
+    def put(self, value):
+        if self.first:  # 最初はプロンプト
+            self.first = False
+            return
+        try:
+            self.n += int(value.numel())
+        except Exception:
+            self.n += 1
+        if self.cb:
+            self.cb(self.n)
+
+    def end(self):
+        pass
+
+
+def natural_key(s: str):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+
+def to_jpeg_bytes(img: Image.Image, max_side: int = 1280, quality: int = 88) -> bytes:
+    img = img.convert("RGB")
+    w, h = img.size
+    s = max_side / max(w, h)
+    if s < 1:
+        img = img.resize((int(w * s), int(h * s)), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def b64_to_bytes(data: str) -> bytes:
+    if "," in data[:100]:
+        data = data.split(",", 1)[1]
+    raw = base64.b64decode(data)
+    # 大きすぎる画像はここで縮めておく（メモリ節約）
+    if len(raw) > 900_000:
+        raw = to_jpeg_bytes(Image.open(io.BytesIO(raw)))
+    return raw
+
+
+def ref_image(rid: str, idx: int) -> Image.Image:
+    return Image.open(io.BytesIO(REFS[rid]["jpegs"][idx])).convert("RGB")
+
+
+def new_ref(jpegs: Optional[List[bytes]] = None, names: Optional[List[str]] = None) -> str:
+    rid = uuid.uuid4().hex[:12]
+    REFS[rid] = {"jpegs": list(jpegs or []), "names": list(names or []),
+                 "embeds": None, "feats": None, "created": time.time()}
+    return rid
+
+
+# ---------------------------------------------------------------- ダウンロード（進み具合つき）
+BAD_EXT = (".bin", ".onnx", ".ckpt", ".msgpack", ".pb", ".h5", ".pt", ".pth", ".md",
+           ".png", ".jpg", ".jpeg", ".gif", ".webp", ".gitattributes", ".ot")
+
+
+def hf_download_plan() -> List[Dict[str, Any]]:
+    """読み込むモデルのファイル一覧と大きさ（まだ手元にない分）を調べる。"""
+    from huggingface_hub import HfApi, try_to_load_from_cache
+    api = HfApi()
+
+    def siblings(repo):
+        info = api.model_info(repo, files_metadata=True)
+        return [(s.rfilename, int(s.size or 0)) for s in info.siblings]
+
+    comps = ("unet/", "text_encoder/", "text_encoder_2/", "tokenizer/", "tokenizer_2/", "scheduler/")
+    wants = [
+        (SD_ID, lambda f: f == "model_index.json" or (
+            f.startswith(comps) and not f.endswith(BAD_EXT) and ".fp16." not in f)),
+        (VAE_FIX, lambda f: f in ("config.json", "diffusion_pytorch_model.safetensors")),
+        (IPA_REPO, lambda f: f in ("models/image_encoder/config.json",
+                                   "models/image_encoder/model.safetensors",
+                                   "sdxl_models/" + IPA_WEIGHT)),
+        (LLM_ID, lambda f: "/" not in f and not f.endswith(BAD_EXT)),
+    ]
+    plan = []
+    for repo, pred in wants:
+        files = [(f, s) for f, s in siblings(repo) if pred(f)]
+        missing = 0
+        for f, s in files:
+            hit = try_to_load_from_cache(repo, f)
+            if not isinstance(hit, str):
+                missing += s
+        plan.append({"repo": repo, "files": [f for f, _ in files], "missing": missing})
+    return plan
+
+
+def hf_blob_bytes(repo: str) -> int:
+    from huggingface_hub import constants
+    d = os.path.join(constants.HF_HUB_CACHE, "models--" + repo.replace("/", "--"), "blobs")
+    total = 0
+    for root, _, files in os.walk(d):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+def hf_download(plan: List[Dict[str, Any]], tr: "Tracker"):
+    from huggingface_hub import snapshot_download
+    missing = sum(p["missing"] for p in plan)
+    if missing <= 0:
+        return
+    base = {p["repo"]: hf_blob_bytes(p["repo"]) for p in plan}
+    done_flag = {"done": False}
+
+    def watch():
+        while not done_flag["done"]:
+            got = sum(max(0, hf_blob_bytes(r) - b) for r, b in base.items())
+            tr.update(min(0.99, got / missing),
+                      f"モデルをダウンロード中（{got / 1e9:.1f} / {missing / 1e9:.1f}GB）")
+            time.sleep(1.0)
+
+    th = threading.Thread(target=watch, daemon=True)
+    th.start()
+    try:
+        for p in plan:
+            if p["missing"] > 0:
+                snapshot_download(p["repo"], allow_patterns=p["files"], max_workers=8)
+    finally:
+        done_flag["done"] = True
+
+
 # ---------------------------------------------------------------- モデル管理
 class Models:
-    """LLM と SDXL を L4 (24GB) で扱うため、必要なほうだけ GPU に置く。"""
+    """LLM と SDXL を GPU で扱う。L4 は入れ替え、T4 は小さいモデル＋省メモリ。"""
 
     def __init__(self):
         self.llm = None
@@ -161,13 +429,10 @@ class Models:
         self.on_gpu = None  # "llm" / "sd" / "both" / None
         self.profile = "large"
 
-    def load(self):
+    def load(self, tr: Tracker):
         global LLM_ID
         import torch
-        from transformers import AutoProcessor, CLIPVisionModelWithProjection, AutoModelForImageTextToText
-        from diffusers import (StableDiffusionXLPipeline, EulerAncestralDiscreteScheduler,
-                               AutoencoderKL)
-
+        tr.stage("gpu", "GPUを確認しています")
         if not torch.cuda.is_available():
             raise RuntimeError("GPUが見つかりません。ランタイムのタイプでGPU（T4 または L4）を選んでください")
         props = torch.cuda.get_device_properties(0)
@@ -180,10 +445,25 @@ class Models:
         STATE["default_steps"] = 28 if self.profile == "large" else 24
         if not LLM_ID:
             LLM_ID = LLM_BIG if self.profile == "large" else LLM_SMALL
+        for k in ("load_sd", "load_ipa", "load_llm", "to_gpu"):
+            tr.set_prior(k, sp(k))
         log(f"GPU: {STATE['gpu']} / 構成: {self.profile} / 言語モデル: {LLM_ID}")
 
-        STATE["load_message"] = "画像モデルを読み込み中（SDXL）"
-        log(STATE["load_message"])
+        tr.stage("plan", "ダウンロードするファイルを調べています")
+        try:
+            plan = hf_download_plan()
+            missing = sum(p["missing"] for p in plan)
+            tr.set_prior("dl", missing / 120e6 + 2)
+            tr.stage("dl", f"モデルをダウンロード中（0 / {missing / 1e9:.1f}GB）")
+            hf_download(plan, tr)
+        except Exception as e:  # 調べられなくても、読み込み時に自動でダウンロードされる
+            log(f"事前ダウンロードを省略: {e}")
+
+        from transformers import AutoProcessor, CLIPVisionModelWithProjection, AutoModelForImageTextToText
+        from diffusers import (StableDiffusionXLPipeline, EulerAncestralDiscreteScheduler,
+                               AutoencoderKL)
+        tr.stage("load_sd", "画像モデルを読み込み中（SDXL）")
+        log(tr.msg)
         image_encoder = CLIPVisionModelWithProjection.from_pretrained(
             IPA_REPO, subfolder="models/image_encoder", torch_dtype=torch.float16
         )
@@ -194,10 +474,9 @@ class Models:
             image_encoder=image_encoder, add_watermarker=False,
         )
         pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(pipe.scheduler.config)
-        STATE["load_message"] = "画風参照モデルを読み込み中（IP-Adapter）"
-        log(STATE["load_message"])
-        pipe.load_ip_adapter(IPA_REPO, subfolder="sdxl_models",
-                             weight_name="ip-adapter-plus_sdxl_vit-h.safetensors")
+        tr.stage("load_ipa", "画風参照モデルを読み込み中（IP-Adapter）")
+        log(tr.msg)
+        pipe.load_ip_adapter(IPA_REPO, subfolder="sdxl_models", weight_name=IPA_WEIGHT)
         pipe.set_progress_bar_config(disable=True)
         try:
             pipe.enable_vae_slicing()
@@ -206,13 +485,14 @@ class Models:
             pass
         self.pipe = pipe
 
-        STATE["load_message"] = "言語モデルを読み込み中（" + LLM_ID.split("/")[-1] + "）"
-        log(STATE["load_message"])
+        tr.stage("load_llm", "言語モデルを読み込み中（" + LLM_ID.split("/")[-1] + "）")
+        log(tr.msg)
         self.processor = AutoProcessor.from_pretrained(LLM_ID)
         if self.profile == "large":
             # CPU に置いておき、使うときだけ GPU に移す
             self.llm = AutoModelForImageTextToText.from_pretrained(
                 LLM_ID, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True)
+            tr.stage("to_gpu", "GPUに載せています")
             pipe.to("cuda")
             self.on_gpu = "sd"
         else:
@@ -226,6 +506,7 @@ class Models:
             self.llm = AutoModelForImageTextToText.from_pretrained(
                 LLM_ID, torch_dtype=torch.float32, quantization_config=qcfg,
                 device_map={"": 0}, low_cpu_mem_usage=True)
+            tr.stage("to_gpu", "GPUに載せています")
             pipe.enable_model_cpu_offload()
             self.on_gpu = "both"
         self.llm.eval()
@@ -251,8 +532,16 @@ class Models:
         gc.collect()
         torch.cuda.empty_cache()
 
+    def swap_cost(self, need: str) -> float:
+        """GPUの載せ替えにかかる秒数の目安。"""
+        if MOCK:
+            return 0.0
+        if self.profile != "large" or self.on_gpu == need:
+            return 0.0
+        return sp("swap")
+
     def use_llm(self):
-        if self.profile != "large" or self.on_gpu == "llm":
+        if MOCK or self.profile != "large" or self.on_gpu == "llm":
             return
         self.pipe.to("cpu")
         self._empty()
@@ -260,25 +549,22 @@ class Models:
         self.on_gpu = "llm"
 
     def use_sd(self):
-        if self.profile != "large" or self.on_gpu == "sd":
+        if MOCK or self.profile != "large" or self.on_gpu == "sd":
             return
         self.llm.to("cpu")
         self._empty()
         self.pipe.to("cuda")
         self.on_gpu = "sd"
 
-    @property
-    def llm_device(self):
-        return next(self.llm.parameters()).device
-
     # ---------------- LLM
     def chat(self, text: str, images: Optional[List[Image.Image]] = None,
-             max_new_tokens: int = 1500, temperature: float = 0.7) -> str:
+             max_new_tokens: int = 1500, temperature: float = 0.7,
+             on_tokens: Optional[Callable[[int], None]] = None, max_side: int = 896) -> str:
         import torch
         self.use_llm()
         content = []
         for im in images or []:
-            content.append({"type": "image", "image": shrink(im, 896)})
+            content.append({"type": "image", "image": shrink(im, max_side)})
         content.append({"type": "text", "text": text})
         messages = [{"role": "user", "content": content}]
         inputs = self.processor.apply_chat_template(
@@ -290,20 +576,29 @@ class Models:
             for k in ("pixel_values", "pixel_values_videos"):
                 if k in inputs and inputs[k] is not None:
                     inputs[k] = inputs[k].to(torch.float32)
+        counter = TokenCounter(on_tokens)
+        t0 = time.time()
         with torch.inference_mode():
             out = self.llm.generate(
                 **inputs, max_new_tokens=max_new_tokens,
                 do_sample=temperature > 0, temperature=max(temperature, 0.01),
-                top_p=0.9, repetition_penalty=1.05,
+                top_p=0.9, repetition_penalty=1.05, streamer=counter,
             )
+        dt = time.time() - t0
+        if counter.n > 60 and dt > 1:  # 実際の速さで目安を直す
+            prof = SPEED[self.profile]
+            prof["tok"] = 0.6 * prof["tok"] + 0.4 * (counter.n / dt)
         trimmed = out[:, inputs["input_ids"].shape[1]:]
-        return self.processor.batch_decode(trimmed, skip_special_tokens=True)[0]
+        text_out = self.processor.batch_decode(trimmed, skip_special_tokens=True)[0]
+        return re.sub(r"<think>.*?</think>", "", text_out, flags=re.S).strip()
 
-    def chat_json(self, text: str, images=None, max_new_tokens=1500, retries=2) -> Any:
+    def chat_json(self, text: str, images=None, max_new_tokens=1500, retries=2,
+                  on_tokens=None, max_side: int = 896) -> Any:
         last = None
         for attempt in range(retries + 1):
             temp = 0.7 if attempt == 0 else 0.3
-            raw = self.chat(text, images, max_new_tokens=max_new_tokens, temperature=temp)
+            raw = self.chat(text, images, max_new_tokens=max_new_tokens, temperature=temp,
+                            on_tokens=on_tokens, max_side=max_side)
             try:
                 return extract_json(raw)
             except Exception as e:
@@ -311,22 +606,61 @@ class Models:
                 log(f"JSON解析失敗（{attempt + 1}回目）: {e}\n{raw[:400]}")
         raise RuntimeError(f"言語モデルの出力を読み取れませんでした: {last}")
 
-    # ---------------- SDXL
-    def ref_embeds(self, ref_id: str, mode: str):
-        """参考画像の IP-Adapter 埋め込みを作ってキャッシュする。"""
+    # ---------------- 参考画像の特徴（IP-Adapter）
+    def _encode(self, images: List[Image.Image]):
+        """画像エンコーダーの最後から2番目の層（IP-Adapter Plus が使う 257×1280）。"""
         import torch
-        ref = REFS[ref_id]
-        if "embeds" not in ref:
-            self.use_sd()
-            images = [shrink(im, 1024) for im in ref["images"]]
-            with torch.inference_mode():
-                embeds = self.pipe.prepare_ip_adapter_image_embeds(
-                    ip_adapter_image=[images], ip_adapter_image_embeds=None,
-                    device="cuda", num_images_per_prompt=1,
-                    do_classifier_free_guidance=True,
-                )
-            ref["embeds"] = [e.to("cpu") for e in embeds]
-        return [e.to("cuda", dtype=torch.float16) for e in ref["embeds"]]
+        dev = self.pipe._execution_device
+        enc = self.pipe.image_encoder
+        pixel = self.pipe.feature_extractor(images, return_tensors="pt").pixel_values
+        pixel = pixel.to(dev, dtype=enc.dtype)
+        with torch.inference_mode():
+            hs = enc(pixel, output_hidden_states=True).hidden_states[-2]
+            un = enc(torch.zeros_like(pixel[:1]), output_hidden_states=True).hidden_states[-2]
+        return hs, un
+
+    def encode_ref(self, rid: str, on_progress: Optional[Callable[[float], None]] = None):
+        """全画像を特徴にし、代表的で互いに違う数枚＋全体の平均で画風の手本を作る。"""
+        import torch
+        ref = REFS[rid]
+        if ref.get("embeds") is not None:
+            return
+        n = len(ref["jpegs"])
+        if n == 0:
+            raise RuntimeError("参考画像がありません")
+        self.use_sd()
+        feats, hs_sum, uncond = [], None, None
+        bs = 16
+        for s in range(0, n, bs):
+            imgs = [ref_image(rid, i) for i in range(s, min(n, s + bs))]
+            hs, un = self._encode(imgs)
+            uncond = un
+            hsf = hs.float()
+            f = hsf.mean(1)
+            feats.append(torch.nn.functional.normalize(f, dim=-1).cpu())
+            part = hsf.sum(0)
+            hs_sum = part if hs_sum is None else hs_sum + part
+            if on_progress:
+                on_progress(min(n, s + bs) / n)
+        feats_t = torch.cat(feats)
+        ref["feats"] = feats_t
+        if n <= 7:
+            chosen = list(range(n))
+            pos, _ = self._encode([ref_image(rid, i) for i in chosen])
+        else:
+            chosen = pick_diverse(feats_t, 6)
+            pos, _ = self._encode([ref_image(rid, i) for i in chosen])
+            mean = (hs_sum / n).to(pos.dtype)[None]
+            pos = torch.cat([pos, mean])
+        neg = uncond.repeat(pos.shape[0], 1, 1)
+        ref["embeds"] = torch.stack([neg, pos]).to("cpu", torch.float16)
+        ref["chosen"] = chosen
+        log(f"参考画像 {n}枚 → 手本 {len(chosen)}枚" + ("＋平均" if n > 7 else ""))
+
+    def ref_embeds(self, rid: str, on_progress=None):
+        import torch
+        self.encode_ref(rid, on_progress)
+        return [REFS[rid]["embeds"].to("cuda", torch.float16)]
 
     def set_ip_scale(self, mode: str, strength: float):
         s = float(max(0.0, min(1.5, strength)))
@@ -339,17 +673,23 @@ class Models:
         self.pipe.set_ip_adapter_scale(scale)
 
     def generate(self, prompt: str, negative: str, width: int, height: int, seed: int,
-                 steps: int, cfg: float, ref_id: Optional[str], mode: str, strength: float):
+                 steps: int, cfg: float, ref_id: Optional[str], mode: str, strength: float,
+                 on_step: Optional[Callable[[int, int], None]] = None):
         import torch
         self.use_sd()
         kwargs = dict(width=width, height=height, num_inference_steps=steps,
                       guidance_scale=cfg,
                       generator=torch.Generator("cpu").manual_seed(seed))
+        if on_step:
+            def cb(pipe, step, timestep, kw):
+                on_step(step + 1, steps)
+                return kw
+            kwargs["callback_on_step_end"] = cb
         if ref_id and ref_id in REFS and strength > 0:
-            kwargs["ip_adapter_image_embeds"] = self.ref_embeds(ref_id, mode)
+            kwargs["ip_adapter_image_embeds"] = self.ref_embeds(ref_id)
             self.set_ip_scale(mode, strength)
         else:
-            # 参考画像なし：IP-Adapter を無効化（ゼロ画像を弱く与える）
+            # 参考画像なし：IP-Adapter を無効化（白い画像を強さ0で与える）
             self.pipe.set_ip_adapter_scale(0.0)
             kwargs["ip_adapter_image"] = [Image.new("RGB", (224, 224), "white")]
         with torch.inference_mode():
@@ -368,10 +708,47 @@ class Models:
             return self.pipe(prompt=prompt, negative_prompt=negative, **kwargs).images[0]
 
 
+def pick_diverse(feats, k: int) -> List[int]:
+    """代表的な1枚から始めて、互いにいちばん違う画像を順に選ぶ（表紙や白紙などの外れは除く）。"""
+    import torch
+    n = feats.shape[0]
+    if n <= k:
+        return list(range(n))
+    center = torch.nn.functional.normalize(feats.mean(0), dim=-1)
+    sim = feats @ center
+    cand = torch.ones(n, dtype=torch.bool)
+    if n >= 20:  # いちばん典型的でない1割は候補から外す
+        cut = torch.quantile(sim, 0.10)
+        cand = sim >= cut
+    first = int(torch.where(cand, sim, torch.full_like(sim, -9)).argmax())
+    chosen = [first]
+    dist = 1 - feats @ feats[first]
+    dist[~cand] = -1
+    while len(chosen) < k:
+        j = int(dist.argmax())
+        if dist[j] <= 0:
+            break
+        chosen.append(j)
+        dist = torch.minimum(dist, 1 - feats @ feats[j])
+        dist[~cand] = -1
+        dist[chosen] = -1
+    return chosen
+
+
+def pick_diverse_ids(rid: str, k: int) -> List[int]:
+    """解析に使う画像を選ぶ。特徴がまだ無ければ均等に間引く。"""
+    ref = REFS[rid]
+    n = len(ref["jpegs"])
+    if n <= k:
+        return list(range(n))
+    if ref.get("feats") is not None:
+        return sorted(pick_diverse(ref["feats"], k))
+    return [round(i * (n - 1) / (k - 1)) for i in range(k)]
+
+
 MODELS = Models()
 
 
-# ---------------------------------------------------------------- モック（GPU不要の確認用）
 def mock_panel(prompt: str, w: int, h: int, seed: int) -> Image.Image:
     rnd = random.Random(seed)
     img = Image.new("RGB", (w, h), (rnd.randint(200, 250),) * 3)
@@ -388,30 +765,67 @@ def mock_panel(prompt: str, w: int, h: int, seed: int) -> Image.Image:
 # ---------------------------------------------------------------- ジョブ
 def new_job(kind: str) -> Dict[str, Any]:
     jid = uuid.uuid4().hex[:12]
-    job = {"id": jid, "kind": kind, "status": "queued", "progress": 0.0,
-           "message": "順番待ち", "result": None, "error": None, "created": time.time()}
+    job = {"id": jid, "kind": kind, "status": "queued", "progress": 0.0, "eta": None,
+           "message": "順番待ち", "result": None, "error": None, "created": time.time(),
+           "started": None, "finished": None}
     JOBS[jid] = job
     # 古いジョブを片付ける
-    for k in [k for k, v in JOBS.items() if time.time() - v["created"] > 6 * 3600]:
+    now = time.time()
+    for k in [k for k, v in JOBS.items()
+              if now - v["created"] > 6 * 3600
+              or (v.get("delivered") and now - v["delivered"] > 120)]:
         JOBS.pop(k, None)
     return job
 
 
+def job_tracker(job) -> Tracker:
+    def emit(p, eta, msg):
+        job["progress"] = p
+        job["eta"] = eta
+        if msg:
+            job["message"] = msg
+    return Tracker(emit)
+
+
 def run_job(job, fn):
+    QUEUE.append(job["id"])
+
     def worker():
         with GPU_LOCK:
+            if job["id"] in QUEUE:
+                QUEUE.remove(job["id"])
+            if job["status"] == "cancelled":
+                return
             job["status"] = "running"
+            job["started"] = time.time()
             try:
                 job["result"] = fn(job)
                 job["status"] = "done"
                 job["progress"] = 1.0
+                job["eta"] = 0.0
                 job["message"] = "完了"
             except Exception as e:
                 traceback.print_exc()
                 job["status"] = "error"
                 job["error"] = str(e)
                 job["message"] = "エラー"
+            finally:
+                job["finished"] = time.time()
+                tr = job.pop("_tracker", None)
+                if tr:
+                    tr.closed = True
+                    with TRACKERS_LOCK:
+                        TRACKERS.discard(tr)
     threading.Thread(target=worker, daemon=True).start()
+
+
+def mock_sleep(sec: float, tr: Optional[Tracker] = None, steps: int = 10):
+    """モック用：時間をかけながら進み具合を動かす。"""
+    sec = sec * MOCK_SPEED
+    for i in range(steps):
+        time.sleep(sec / steps)
+        if tr:
+            tr.update((i + 1) / steps)
 
 
 # ---------------------------------------------------------------- プロンプト（LLM向け）
@@ -434,6 +848,76 @@ ANALYZE_PROMPT = """あなたは漫画の作画監督です。添付の参考画
   ]
 }}"""
 
+STORY_CHUNK_PROMPT = """あなたは漫画の編集者です。ある漫画のページ画像を最初から順番に読んでいます。
+添付は {start}〜{end} ページ目です（全{total}ページ）。日本の漫画なので、ページの中は右上から左下へ読みます。
+
+# ここまでの読書メモ
+{memo}
+
+# やること
+添付ページのコマ・絵・セリフを読み、上の読書メモに書き足して、新しい読書メモを日本語で書いてください。
+- 【あらすじ】これまでの出来事を順番に。誰が何をして、どうなったか具体的に（固有名詞やセリフの要点も）。
+- 【人物】名前（分からなければ見た目で呼ぶ）、立場、性格、口調、人物どうしの関係、見た目の特徴。
+- 【演出】1ページのコマ数の目安、セリフの量、テンポ、大ゴマ・見開きの使い方、ギャグかシリアスか。
+- 【気になる点】伏線や、まだ解決していないこと。
+メモ全体で1200字以内。メモだけを出力してください。"""
+
+STORY_FINAL_PROMPT = """次は、ある漫画を最初から最後まで読んだ読書メモです。
+
+{memo}
+
+このメモをもとに、次のJSONだけを出力してください（説明文は不要）：
+{{
+  "title_guess": "作品名（分からなければ内容に合う仮題）",
+  "synopsis": "物語のあらすじ（日本語、300〜500字。起承転結が分かるように）",
+  "characters": [{{"name": "人物名", "role": "立場・性格・口調", "look_ja": "見た目の特徴"}}],
+  "ending": "最後の場面で物語がどうなっているか（日本語、1〜2文）",
+  "open_threads": ["未解決の伏線や、続きが気になる点"],
+  "direction": "演出の特徴（1ページのコマ数、セリフ量、テンポ、大ゴマの使い方、ジャンルの雰囲気など。日本語、2〜3文）",
+  "panels_per_page": 1ページあたりの平均コマ数（数値）
+}}"""
+
+SYNOPSIS_PROMPT = """あなたは人気漫画の原作者です。{task}
+
+# 画風
+{style_ja}
+
+# 登場人物
+{chars}
+{story_block}
+# 長さ
+{length}
+{hint}
+# 条件
+- 話は起承転結がはっきりしていて、最後にきちんとオチがつくこと。
+- 長さに合った量の出来事にすること（短い作品に詰め込みすぎない）。
+- あらすじは {syn_len} 字程度の日本語で、場面の順番が分かるように書くこと。
+
+次のJSONだけを出力してください：
+{{
+  "title": "タイトル（日本語）",
+  "synopsis": "あらすじ",
+  "characters": [
+    {{"name": "人物名", "role": "立場・性格・口調",
+      "gender_tag": "1girl / 1boy / 1other のどれか",
+      "look_ja": "見た目の説明（日本語）",
+      "look_tags": "見た目を表す英語Danbooruタグをカンマ区切りで10〜20個（髪型・髪色・目・服装など）"}}
+  ]
+}}"""
+
+SYNOPSIS_TASKS = {
+    "auto": ("登場人物と画風に合う、新しいオリジナルの話を考えてください。"
+             "読者が最後に「笑える」「ぐっとくる」「なるほど」と感じる話にすること。"
+             "characters には話に出る人物を全員書くこと（上の人物はそのままの名前と見た目で使い、必要なら新しい人物を足す）。"),
+    "recast": ("下の漫画と同じ筋書き（出来事の順番・山場・オチ）のまま、登場人物をまったく別のキャラクターに置き換えた話を作ってください。"
+               "新しい人物は、名前・見た目・性格を元の人物と変え、画風に合うデザインにすること。"
+               "人物が変わったことで生まれるセリフや反応の違いも楽しめるようにすること。"
+               "characters には新しい人物を全員書くこと（元の人物は出さない）。"),
+    "sequel": ("下の漫画の続きの話を予想して作ってください。"
+               "最後の場面と未解決の点から自然につながり、人物の性格・口調・関係を保つこと。"
+               "characters には続きに出る人物を全員書くこと（元の人物はそのままの名前と見た目で使い、必要なら新しい人物を足す）。"),
+}
+
 OUTLINE_PROMPT = """あなたはプロの漫画編集者です。次のあらすじから{fmt_desc}の漫画の構成を作ってください。
 
 # あらすじ
@@ -441,9 +925,9 @@ OUTLINE_PROMPT = """あなたはプロの漫画編集者です。次のあらす
 
 # 登場人物
 {chars}
-
+{direction}
 # 条件
-- 全{n_units}{unit}。{unit_rule}
+- {length_rule}{unit_rule}
 - 起承転結がはっきりし、最後のコマ・ページで話がきちんと落ちること。
 - 登場人物の名前は上の一覧の表記を使うこと（新しい人物を出してもよい）。
 
@@ -461,7 +945,7 @@ PAGE_PROMPT = """あなたはプロの漫画家です。次の{unit}のネーム
 タイトル：{title}
 全体のあらすじ：{synopsis}
 画風：{style_ja}
-
+{direction}
 # 登場人物
 {chars}
 
@@ -474,7 +958,7 @@ PAGE_PROMPT = """あなたはプロの漫画家です。次の{unit}のネーム
 
 # ルール
 - コマは読む順に並べる。各コマに構図（ロング・アップ・あおりなど）と動きを具体的に。
-- セリフは日本語で短く自然に（1つの吹き出しは25文字以内）。セリフがないコマがあってもよい。
+- セリフは日本語で短く自然に（1つの吹き出しは25文字以内）。人物ごとの口調を守る。セリフがないコマがあってもよい。
 - "prompt" は画像生成用の英語Danbooruタグ（人物の髪や服などの見た目は書かない。人数、構図、表情、動作、背景、時間帯、カメラアングルを書く）。
 - "size" は large / medium / small。見せ場は large。
 - "kind" は speech（会話）/ thought（心の声）/ narration（ナレーション）/ shout（叫び）。
@@ -500,22 +984,67 @@ def chars_text(characters: List[Dict[str, Any]]) -> str:
         return "（指定なし。あらすじから決めてよい）"
     lines = []
     for c in characters:
-        lines.append(f"- {c.get('name', '?')}：{c.get('look_ja', '') or c.get('role', '')}")
+        desc = "、".join(x for x in [c.get("role", ""), c.get("look_ja", "")] if x)
+        lines.append(f"- {c.get('name', '?')}：{desc}")
     return "\n".join(lines)
 
 
+def story_text(story: Optional[Dict[str, Any]]) -> str:
+    if not story:
+        return ""
+    parts = []
+    if story.get("title_guess"):
+        parts.append(f"作品：{story['title_guess']}")
+    if story.get("synopsis"):
+        parts.append(f"あらすじ：{story['synopsis']}")
+    if story.get("ending"):
+        parts.append(f"最後の場面：{story['ending']}")
+    threads = story.get("open_threads") or []
+    if threads:
+        parts.append("未解決の点：" + " / ".join(str(t) for t in threads))
+    chars = story.get("characters") or []
+    if chars:
+        parts.append("元の人物：" + " / ".join(
+            f"{c.get('name', '?')}（{c.get('role', '')}）" for c in chars if isinstance(c, dict)))
+    return "\n".join(parts)
+
+
+def length_text(fmt: str, count: int) -> str:
+    if count <= 0:
+        return "長さはおまかせ（話に合う長さ）"
+    return f"4コマ漫画 {count}本分" if fmt == "yonkoma" else f"{count}ページの漫画"
+
+
 # ---------------------------------------------------------------- API モデル
+class RefReq(BaseModel):
+    images: List[str] = []
+    names: List[str] = []
+
+
 class AnalyzeReq(BaseModel):
-    images: List[str]
+    ref_id: Optional[str] = None
+    images: List[str] = []  # 古いアプリ用（ref_id を使わない場合）
     notes: str = ""
+    read_story: bool = False  # 漫画として順番に読み、話の流れもつかむ
+
+
+class SynopsisReq(BaseModel):
+    mode: str = "auto"  # auto（完全おまかせ）/ recast（同じ話を別キャラで）/ sequel（続きを予想）
+    hint: str = ""
+    format: str = "pages"
+    count: int = 0  # 0 = おまかせ
+    characters: List[Dict[str, Any]] = []
+    style_ja: str = ""
+    story: Optional[Dict[str, Any]] = None
 
 
 class PlanReq(BaseModel):
     synopsis: str
     format: str = "pages"  # "yonkoma" / "pages"
-    count: int = 10  # 4コマ本数 または ページ数
+    count: int = 10  # 4コマ本数 または ページ数（0 = おまかせ）
     characters: List[Dict[str, Any]] = []
     style_ja: str = ""
+    direction: str = ""  # 読み込んだ漫画の演出の特徴（おまかせ時に使う）
 
 
 class PanelReq(BaseModel):
@@ -535,18 +1064,22 @@ class PanelReq(BaseModel):
     extra_negative: str = ""
 
 
-class RefReq(BaseModel):
-    images: List[str]
-
-
 # ---------------------------------------------------------------- エンドポイント
+def panel_seconds(steps: int = 0) -> float:
+    steps = steps or STATE["default_steps"]
+    return steps * sp("sd_step") + sp("sd_over")
+
+
 @app.get("/health")
 def health():
+    running = [j for j in JOBS.values() if j["status"] == "running"]
     return {
         "ok": not STATE["loading"] and STATE["load_error"] is None,
         "loading": STATE["loading"],
         "message": STATE["load_message"],
         "error": STATE["load_error"],
+        "progress": round(STATE["load_progress"], 4),
+        "eta": None if STATE["load_eta"] is None else round(STATE["load_eta"], 1),
         "gpu": STATE["gpu"],
         "mock": MOCK,
         "version": VERSION,
@@ -555,6 +1088,11 @@ def health():
         "profile": STATE["profile"],
         "default_steps": STATE["default_steps"],
         "busy": GPU_LOCK.locked(),
+        "queue": len(QUEUE),
+        "job": ({"kind": running[0]["kind"], "progress": round(running[0]["progress"], 3),
+                 "message": running[0]["message"]} if running else None),
+        "est": {"panel": round(panel_seconds(), 1), "tok": round(sp("tok"), 1)} if STATE["profile"] or MOCK else None,
+        "uptime": round(time.time() - STATE["started_at"]),
     }
 
 
@@ -565,50 +1103,229 @@ def require_ready():
         raise HTTPException(500, f"モデルの読み込みに失敗しました：{STATE['load_error']}")
 
 
+def require_ref(rid: Optional[str]):
+    if not rid or rid not in REFS:
+        raise HTTPException(409, "参考画像が見つかりません（再登録が必要です）")
+
+
 @app.post("/refs")
 def set_refs(req: RefReq):
-    """参考画像を登録して ref_id を返す（再接続時の再登録にも使う）。"""
+    """参考画像をまとめて登録して ref_id を返す（古いアプリ用。枚数の制限なし）。"""
     require_ready()
     if not req.images:
         raise HTTPException(400, "画像がありません")
-    imgs = [b64_to_image(b) for b in req.images[:8]]
-    rid = uuid.uuid4().hex[:12]
-    REFS[rid] = {"images": imgs}
-    return {"ref_id": rid, "count": len(imgs)}
+    rid = new_ref([b64_to_bytes(b) for b in req.images], req.names)
+    return {"ref_id": rid, "count": len(REFS[rid]["jpegs"])}
+
+
+@app.post("/refs/new")
+def refs_new():
+    """参考画像の入れ物を作る。画像は /refs/{ref_id}/add で少しずつ送る。"""
+    require_ready()
+    return {"ref_id": new_ref()}
+
+
+@app.post("/refs/{ref_id}/add")
+def refs_add(ref_id: str, req: RefReq):
+    require_ref(ref_id)
+    ref = REFS[ref_id]
+    for i, b in enumerate(req.images):
+        ref["jpegs"].append(b64_to_bytes(b))
+        ref["names"].append(req.names[i] if i < len(req.names) else "")
+    ref["embeds"] = None
+    ref["feats"] = None
+    return {"ref_id": ref_id, "count": len(ref["jpegs"])}
+
+
+@app.get("/refs/{ref_id}")
+def refs_info(ref_id: str):
+    require_ref(ref_id)
+    ref = REFS[ref_id]
+    return {"ref_id": ref_id, "count": len(ref["jpegs"]), "encoded": ref.get("embeds") is not None}
+
+
+def even_pick(n: int, k: int) -> List[int]:
+    if n <= k:
+        return list(range(n))
+    return sorted(set(round(i * (n - 1) / (k - 1)) for i in range(k)))
 
 
 @app.post("/analyze")
 def analyze(req: AnalyzeReq):
     require_ready()
-    if not req.images:
+    if req.ref_id:
+        require_ref(req.ref_id)
+        rid = req.ref_id
+    elif req.images:
+        rid = new_ref([b64_to_bytes(b) for b in req.images])
+    else:
         raise HTTPException(400, "参考画像がありません")
-    imgs = [b64_to_image(b) for b in req.images[:8]]
-    rid = uuid.uuid4().hex[:12]
-    REFS[rid] = {"images": imgs}
+    n = len(REFS[rid]["jpegs"])
+    if n == 0:
+        raise HTTPException(400, "参考画像がありません")
     job = new_job("analyze")
+    large = (STATE["profile"] == "large") and not MOCK
+    read = req.read_story and n >= 2
+    cap = 48 if (large or MOCK) else 24
+    per = 4 if (large or MOCK) else 2
+    story_ids = even_pick(n, cap) if read else []
+    chunks = [story_ids[i:i + per] for i in range(0, len(story_ids), per)]
+    swap = sp("swap") if large else 0.0
 
     def fn(job):
-        job["message"] = "参考画像を観察しています"
-        job["progress"] = 0.1
+        tr = job_tracker(job)
+        job["_tracker"] = tr
+        encoded = REFS[rid].get("embeds") is not None
+        tr.add("embed", 0.5 if encoded else MODELS.swap_cost("sd") + n * sp("enc") + 1)
+        chunk_tok = 520.0
+        for ci, ch in enumerate(chunks):
+            tr.add(f"read{ci}", (swap if ci == 0 else 0) + len(ch) * sp("img_read") + chunk_tok / sp("tok"))
+        if read:
+            tr.add("story", 650 / sp("tok"))
+        tr.add("style", (0 if read else swap) + 8 * sp("img_read") + 850 / sp("tok"))
+
+        # 1) 全画像の特徴（画風の手本と、解析用の画像選び）
+        tr.stage("embed", f"参考画像 {n}枚の特徴を調べています")
         if MOCK:
-            time.sleep(1.5)
+            mock_sleep(n * sp("enc") + 0.5, tr)
+            REFS[rid]["embeds"] = "mock"
+        else:
+            MODELS.encode_ref(rid, lambda f: tr.update(f))
+
+        # 2) 漫画として順番に読む
+        story = None
+        if read:
+            memo = "（まだ何も読んでいません）"
+            for ci, ch in enumerate(chunks):
+                a, b = ch[0] + 1, ch[-1] + 1
+                note = f"漫画を読んでいます（{a}〜{b}ページ目／{n}ページ）"
+                if len(story_ids) < n:
+                    note += f"・{len(story_ids)}ページを抜き出して読みます"
+                tr.stage(f"read{ci}", note)
+                if MOCK:
+                    mock_sleep(len(ch) * sp("img_read") + chunk_tok / sp("tok"), tr)
+                    memo = f"（デモ）{b}ページ目まで読んだメモ"
+                else:
+                    imgs = [ref_image(rid, i) for i in ch]
+                    memo = MODELS.chat(
+                        STORY_CHUNK_PROMPT.format(start=a, end=b, total=n, memo=memo), imgs,
+                        max_new_tokens=1400, temperature=0.3, max_side=1024 if large else 896,
+                        on_tokens=lambda k: tr.update(min(0.98, k / chunk_tok)))
+            tr.stage("story", "話の流れをまとめています")
+            if MOCK:
+                mock_sleep(650 / sp("tok"), tr)
+                story = {"title_guess": "デモ作品", "synopsis": "（デモ）少女が転校先で不思議な猫と出会い、町の秘密に近づいていく。",
+                         "characters": [{"name": "ミナ", "role": "主人公。明るく突っ走る", "look_ja": "黒髪ボブの女の子"},
+                                        {"name": "クロ", "role": "しゃべる黒猫。皮肉屋", "look_ja": "黒猫"}],
+                         "ending": "ミナが古い地図を見つけたところで終わる。",
+                         "open_threads": ["地図の印は何か", "クロの正体"],
+                         "direction": "1ページ5コマ前後。会話多めのテンポのよいコメディ。", "panels_per_page": 5}
+            else:
+                story = MODELS.chat_json(STORY_FINAL_PROMPT.format(memo=memo), max_new_tokens=1600,
+                                         on_tokens=lambda k: tr.update(min(0.98, k / 650)))
+                story["memo"] = memo
+
+        # 3) 画風と人物の設定書
+        tr.stage("style", "画風と登場人物を観察しています")
+        if MOCK:
+            mock_sleep(850 / sp("tok"), tr)
             res = {"monochrome": True, "style_ja": "（デモ）太めの線とトーンの白黒漫画。",
                    "style_tags": "thick lineart, screentone, clean lines",
-                   "characters": [{"name": "人物A", "gender_tag": "1girl",
+                   "characters": [{"name": "ミナ" if story else "人物A", "gender_tag": "1girl",
                                    "look_ja": "黒髪ボブの女の子", "look_tags": "black hair, bob cut"}]}
         else:
-            notes = f"\nユーザーからの補足：{req.notes}\n" if req.notes.strip() else ""
+            ids = pick_diverse_ids(rid, 8)
+            imgs = [ref_image(rid, i) for i in ids]
+            notes = ""
+            if req.notes.strip():
+                notes += f"\nユーザーからの補足：{req.notes}\n"
+            if story and story.get("characters"):
+                names = "、".join(str(c.get("name")) for c in story["characters"] if isinstance(c, dict))
+                notes += f"\nこの漫画の登場人物：{names}。画像に出てくる人物はこの名前で、見つかる人物は全員書くこと。\n"
             res = MODELS.chat_json(ANALYZE_PROMPT.format(n=len(imgs), notes=notes), imgs,
-                                   max_new_tokens=1200)
-            # 先に埋め込みも作っておく
-            job["message"] = "画風の特徴を記録しています"
-            job["progress"] = 0.8
-            MODELS.ref_embeds(rid, "style")
+                                   max_new_tokens=1400,
+                                   on_tokens=lambda k: tr.update(min(0.98, k / 850)))
+        chars = [c for c in (res.get("characters") or []) if isinstance(c, dict)]
+        if story:
+            roles = {str(c.get("name")): c for c in story.get("characters") or [] if isinstance(c, dict)}
+            for c in chars:
+                s = roles.get(str(c.get("name")))
+                if s and s.get("role"):
+                    c["role"] = s["role"]
+        res["characters"] = chars
         res["ref_id"] = rid
+        res["count"] = n
+        if story:
+            res["story"] = story
+        tr.close("完了")
         return res
 
     run_job(job, fn)
     return {"job_id": job["id"], "ref_id": rid}
+
+
+def norm_char(c: Dict[str, Any]) -> Dict[str, Any]:
+    g = str(c.get("gender_tag", "1other"))
+    if g not in ("1girl", "1boy", "1other"):
+        g = "1other"
+    return {"name": str(c.get("name", "人物")).strip() or "人物", "role": str(c.get("role", "")),
+            "gender_tag": g, "look_ja": str(c.get("look_ja", "")), "look_tags": str(c.get("look_tags", ""))}
+
+
+@app.post("/synopsis")
+def synopsis(req: SynopsisReq):
+    require_ready()
+    mode = req.mode if req.mode in SYNOPSIS_TASKS else "auto"
+    if mode in ("recast", "sequel") and not req.story:
+        raise HTTPException(400, "先に参考の漫画を「話も読む」で読み込んでください")
+    job = new_job("synopsis")
+    count = max(0, min(int(req.count), 40))
+    if count <= 0:
+        syn_len = 400
+    elif req.format == "yonkoma":
+        syn_len = max(150, min(1000, 90 * count))
+    else:
+        syn_len = max(200, min(1200, 60 * count))
+    expect = syn_len * 1.2 + 120 * max(1, len(req.characters) or 2)
+
+    def fn(job):
+        tr = job_tracker(job)
+        job["_tracker"] = tr
+        tr.add("write", MODELS.swap_cost("llm") + expect / sp("tok"))
+        label = {"auto": "お話を考えています", "recast": "別のキャラクターで話を作り直しています",
+                 "sequel": "続きの話を考えています"}[mode]
+        tr.stage("write", label)
+        if MOCK:
+            mock_sleep(expect / sp("tok"), tr)
+            names = [c.get("name") for c in req.characters] or ["ミナ"]
+            if mode == "recast":
+                chars = [{"name": "ハル", "role": "元気な男の子", "gender_tag": "1boy",
+                          "look_ja": "短い茶髪の男の子", "look_tags": "brown hair, short hair, school uniform"}]
+                syn = "（デモ）同じ筋書きで、主人公を元気な男の子ハルに変えた話。転校初日に不思議な猫と出会い、町の秘密に近づく。"
+            elif mode == "sequel":
+                chars = [norm_char(c) for c in req.characters]
+                syn = f"（デモ）続き：{names[0]}は古い地図の印をたどって旧校舎へ。そこでクロの正体を知る。"
+            else:
+                chars = [norm_char(c) for c in req.characters]
+                syn = f"（デモ）{names[0]}が雨の日に拾った傘が、持ち主のところへ勝手に歩いていく。追いかけた先で小さな恋が始まる。"
+            return {"title": "デモのお話", "synopsis": syn, "characters": chars, "mode": mode}
+        hint = f"# 希望\n{req.hint.strip()}\n" if req.hint.strip() else ""
+        story_block = ""
+        if mode in ("recast", "sequel"):
+            story_block = "\n# 元の漫画\n" + story_text(req.story) + "\n"
+        data = MODELS.chat_json(SYNOPSIS_PROMPT.format(
+            task=SYNOPSIS_TASKS[mode], style_ja=req.style_ja or "指定なし",
+            chars=chars_text(req.characters), story_block=story_block,
+            length=length_text(req.format, count), hint=hint, syn_len=syn_len),
+            max_new_tokens=int(expect * 1.8) + 300,
+            on_tokens=lambda k: tr.update(min(0.98, k / expect)))
+        chars = [norm_char(c) for c in (data.get("characters") or []) if isinstance(c, dict)]
+        tr.close("完了")
+        return {"title": str(data.get("title", "")), "synopsis": str(data.get("synopsis", "")),
+                "characters": chars, "mode": mode}
+
+    run_job(job, fn)
+    return {"job_id": job["id"]}
 
 
 @app.post("/plan")
@@ -618,45 +1335,79 @@ def plan(req: PlanReq):
         raise HTTPException(400, "あらすじが空です")
     job = new_job("plan")
     yonkoma = req.format == "yonkoma"
-    n_units = max(1, min(int(req.count), 40))
+    auto_len = int(req.count) <= 0
+    n_units = 6 if auto_len else max(1, min(int(req.count), 40))
     unit = "本" if yonkoma else "ページ"
     page_unit = "4コマ" if yonkoma else "ページ"
+    ppp = 4 if yonkoma else 5
+
+    def page_prior(n_panels: int) -> float:
+        return (120 * n_panels + 40) / sp("tok") + 1.0
 
     def fn(job):
+        tr = job_tracker(job)
+        job["_tracker"] = tr
+        out_tok = 60 + 45 * n_units
+        tr.add("outline", MODELS.swap_cost("llm") + out_tok / sp("tok") + 1)
+        for i in range(n_units):
+            tr.add(f"p{i}", page_prior(ppp))
         chars = chars_text(req.characters)
         if MOCK:
-            return mock_plan(req, yonkoma, n_units, job)
-        job["message"] = "全体の構成を考えています"
-        job["progress"] = 0.03
-        fmt_desc = f"4コマ漫画{n_units}本" if yonkoma else f"{n_units}ページ"
+            return mock_plan(req, yonkoma, n_units, tr)
+        tr.stage("outline", "全体の構成を考えています")
+        if auto_len:
+            fmt_desc = "4コマ漫画" if yonkoma else "ストーリー"
+            length_rule = ("全体の長さはあなたが話に合わせて決めてよい（4コマなら2〜8本）。" if yonkoma
+                           else "全体の長さはあなたが話に合わせて決めてよい（4〜24ページ）。")
+        else:
+            fmt_desc = f"4コマ漫画{n_units}本" if yonkoma else f"{n_units}ページ"
+            length_rule = f"全{n_units}{page_unit if not yonkoma else unit}。"
         unit_rule = ("1本は必ず4コマ（起・承・転・結）。panels は必ず 4。" if yonkoma
                      else "1ページは3〜6コマ。見せ場のページはコマを少なく大きく。")
+        direction = f"\n# 演出の方針（参考の漫画から）\n{req.direction.strip()}\n" if req.direction.strip() else ""
         outline = MODELS.chat_json(OUTLINE_PROMPT.format(
-            fmt_desc=fmt_desc, synopsis=req.synopsis, chars=chars, n_units=n_units,
-            unit=page_unit if not yonkoma else unit, unit_rule=unit_rule),
-            max_new_tokens=300 + 120 * n_units)
-        units = outline.get("units") or []
-        # 数を合わせる
-        if len(units) < n_units:
-            for i in range(len(units), n_units):
+            fmt_desc=fmt_desc, synopsis=req.synopsis, chars=chars, direction=direction,
+            length_rule=length_rule, unit_rule=unit_rule,
+            unit=page_unit if not yonkoma else unit),
+            max_new_tokens=300 + 120 * 40 if auto_len else 300 + 120 * n_units,
+            on_tokens=lambda k: tr.update(min(0.98, k / out_tok)))
+        units = [u for u in (outline.get("units") or []) if isinstance(u, dict)]
+        if auto_len:
+            total = max(1, min(len(units) or 4, 40))
+        else:
+            total = n_units
+            # 数を合わせる
+            for i in range(len(units), total):
                 units.append({"no": i + 1, "summary": "（続き）", "panels": 4})
-        units = units[:n_units]
+        units = units[:total]
+        if not units:
+            units = [{"no": 1, "summary": req.synopsis[:80], "panels": 4}]
+        # 実際のコマ数で残り時間の目安を作り直す
+        for i in range(n_units):
+            tr.remove(f"p{i}")
+        sizes = []
+        for u in units:
+            sizes.append(4 if yonkoma else max(1, min(int(u.get("panels") or 4), 7)))
+        for i, s in enumerate(sizes):
+            tr.add(f"q{i}", page_prior(s))
         title = outline.get("title") or "無題"
         pages = []
         prev_summaries: List[str] = []
         for i, u in enumerate(units):
-            job["message"] = f"{i + 1}/{n_units}{unit}目のネームを作っています"
-            job["progress"] = 0.05 + 0.95 * (i / n_units)
-            n_panels = 4 if yonkoma else max(1, min(int(u.get("panels") or 4), 7))
+            n_panels = sizes[i]
+            tr.stage(f"q{i}", f"{i + 1}/{len(units)}{unit}目のネームを作っています")
             prev = "\n".join(prev_summaries[-4:]) or "（最初の" + page_unit + "）"
+            expect = 120 * n_panels + 40
             data = MODELS.chat_json(PAGE_PROMPT.format(
                 unit=page_unit, title=title, synopsis=req.synopsis,
-                style_ja=req.style_ja or "指定なし", chars=chars, prev=prev,
-                no=i + 1, total=n_units, summary=u.get("summary", ""), n_panels=n_panels),
-                max_new_tokens=350 * n_panels + 200)
+                style_ja=req.style_ja or "指定なし", direction=direction, chars=chars, prev=prev,
+                no=i + 1, total=len(units), summary=u.get("summary", ""), n_panels=n_panels),
+                max_new_tokens=350 * n_panels + 200,
+                on_tokens=lambda k: tr.update(min(0.98, k / expect)))
             panels = normalize_panels(data.get("panels") or [], n_panels if yonkoma else None)
             pages.append({"summary": u.get("summary", ""), "panels": panels})
             prev_summaries.append(f"{i + 1}{unit}目：{u.get('summary', '')}")
+        tr.close("完了")
         return {"title": title, "format": req.format, "pages": pages}
 
     run_job(job, fn)
@@ -697,15 +1448,16 @@ def normalize_panels(panels: List[Dict[str, Any]], exact: Optional[int]) -> List
     return out
 
 
-def mock_plan(req: PlanReq, yonkoma: bool, n_units: int, job) -> Dict[str, Any]:
+def mock_plan(req: PlanReq, yonkoma: bool, n_units: int, tr: Tracker) -> Dict[str, Any]:
     sentences = [s for s in re.split(r"[。！？\n]", req.synopsis) if s.strip()] or ["話が始まる"]
     names = [c.get("name", "人物A") for c in req.characters] or ["人物A"]
+    tr.stage("outline", "全体の構成を考えています")
+    mock_sleep(0.6, tr)
     pages = []
     k = 0
     for i in range(n_units):
-        job["progress"] = (i + 1) / n_units
-        job["message"] = f"{i + 1}/{n_units}"
-        time.sleep(0.3)
+        tr.stage(f"p{i}", f"{i + 1}/{n_units}のネームを作っています")
+        mock_sleep(0.3, tr, 3)
         n = 4 if yonkoma else [4, 5, 3, 6][i % 4]
         panels = []
         for j in range(n):
@@ -719,6 +1471,7 @@ def mock_plan(req: PlanReq, yonkoma: bool, n_units: int, job) -> Dict[str, Any]:
                               "text": s[:24] or "……"}],
                 "sfx": "ドン" if j == n - 1 else ""})
         pages.append({"summary": sentences[i % len(sentences)], "panels": panels})
+    tr.close("完了")
     return {"title": "デモ漫画", "format": req.format, "pages": pages}
 
 
@@ -727,7 +1480,21 @@ def job_status(job_id: str):
     job = JOBS.get(job_id)
     if not job:
         raise HTTPException(404, "ジョブが見つかりません（サーバーが再起動した可能性があります）")
-    return {k: job[k] for k in ("id", "kind", "status", "progress", "message", "result", "error")}
+    out = {k: job[k] for k in ("id", "kind", "status", "progress", "eta", "message", "result", "error")}
+    if job["status"] == "done" and job["kind"] == "panel" and not job.get("delivered"):
+        # 描いた絵はアプリに渡したら少し後に消す（Colab にも残さない）
+        job["delivered"] = time.time()
+        threading.Timer(120, lambda: JOBS.pop(job_id, None)).start()
+    out["progress"] = round(out["progress"], 4)
+    if out["eta"] is not None:
+        out["eta"] = round(out["eta"], 1)
+    if job["started"]:
+        out["elapsed"] = round((job["finished"] or time.time()) - job["started"], 1)
+    if job["status"] == "queued" and job["id"] in QUEUE:
+        ahead = QUEUE.index(job["id"])
+        out["queue"] = ahead
+        out["message"] = "前の処理が終わるのを待っています" + (f"（あと{ahead}件）" if ahead else "")
+    return out
 
 
 def build_prompt(req: PanelReq) -> str:
@@ -757,40 +1524,133 @@ def build_prompt(req: PanelReq) -> str:
     return ", ".join(p for p in parts if p)
 
 
-@app.post("/panel")
-def panel(req: PanelReq):
-    require_ready()
+def panel_args(req: PanelReq):
     w, h = nearest_bucket(req.width, req.height)
     seed = req.seed if req.seed >= 0 else random.randint(0, 2 ** 31 - 1)
     prompt = build_prompt(req)
     negative = BASE_NEG + (", color" if req.monochrome else ", monochrome, greyscale")
     if req.extra_negative:
         negative += ", " + req.extra_negative
+    steps = max(10, min(req.steps or STATE["default_steps"], 50))
+    return w, h, seed, prompt, negative, steps
+
+
+def draw_panel(req: PanelReq, tr: Optional[Tracker] = None) -> Dict[str, Any]:
+    """GPU_LOCK を持った状態で呼ぶ。"""
+    w, h, seed, prompt, negative, steps = panel_args(req)
+    use_ref = bool(req.ref_id and req.strength > 0)
     t0 = time.time()
-    with GPU_LOCK:
-        if MOCK:
-            time.sleep(0.6)
-            img = mock_panel(prompt, w, h, seed)
-        else:
-            if req.ref_id and req.ref_id not in REFS:
-                raise HTTPException(409, "参考画像が見つかりません（再登録が必要です）")
-            img = MODELS.generate(prompt, negative, w, h, seed, max(10, min(req.steps or STATE['default_steps'], 50)),
-                                  req.cfg, req.ref_id, req.mode, req.strength)
+    if tr:
+        need_enc = use_ref and REFS.get(req.ref_id, {}).get("embeds") is None
+        n = len(REFS[req.ref_id]["jpegs"]) if need_enc else 0
+        tr.add("prep", MODELS.swap_cost("sd") + (n * sp("enc") + 1 if need_enc else 0.3))
+        scale = (w * h) / (1024 * 1024)
+        tr.add("gen", steps * sp("sd_step") * scale + sp("sd_over"))
+        tr.stage("prep", "画風の手本を用意しています" if need_enc else "描く準備をしています")
+    if MOCK:
+        if tr:
+            mock_sleep(0.3, tr, 2)
+            tr.stage("gen", "描いています")
+        for s in range(steps):
+            time.sleep(sp("sd_step"))
+            if tr:
+                tr.update((s + 1) / steps * 0.95, f"描いています（{s + 1}/{steps}）")
+        img = mock_panel(prompt, w, h, seed)
+    else:
+        if use_ref:
+            MODELS.encode_ref(req.ref_id, (lambda f: tr.update(f)) if tr else None)
+        if tr:
+            tr.stage("gen", "描いています")
+        marks = {"first": None, "last": None}
+
+        def on_step(s, total):
+            now = time.time()
+            if marks["first"] is None:
+                marks["first"] = now
+            marks["last"] = now
+            if tr:
+                tr.update(s / total * 0.95, f"描いています（{s}/{total}）")
+
+        img = MODELS.generate(prompt, negative, w, h, seed, steps, req.cfg,
+                              req.ref_id if use_ref else None, req.mode, req.strength, on_step)
+        # 実際の速さで目安を直す
+        try:
+            prof = SPEED[STATE["profile"]]
+            if marks["first"] and marks["last"] and steps > 2:
+                per = (marks["last"] - marks["first"]) / (steps - 1) / ((w * h) / (1024 * 1024))
+                prof["sd_step"] = 0.6 * prof["sd_step"] + 0.4 * per
+                over = (time.time() - t0) - per * steps
+                if over > 0:
+                    prof["sd_over"] = 0.6 * prof["sd_over"] + 0.4 * over
+        except Exception:
+            pass
     return {"image": image_to_b64(img, "JPEG", 90), "seed": seed, "width": w, "height": h,
             "prompt": prompt, "seconds": round(time.time() - t0, 1)}
 
 
+@app.post("/panel")
+def panel(req: PanelReq):
+    """1コマ描く（終わるまで待つ。古いアプリ用）。"""
+    require_ready()
+    if req.ref_id and req.strength > 0:
+        require_ref(req.ref_id)
+    with GPU_LOCK:
+        return draw_panel(req)
+
+
+@app.post("/panel_job")
+def panel_job(req: PanelReq):
+    """1コマ描く（ジョブとして受け付け、進み具合を /job/{id} で返す）。"""
+    require_ready()
+    if req.ref_id and req.strength > 0:
+        require_ref(req.ref_id)
+    job = new_job("panel")
+
+    def fn(job):
+        tr = job_tracker(job)
+        job["_tracker"] = tr
+        res = draw_panel(req, tr)
+        tr.close("完了")
+        return res
+
+    run_job(job, fn)
+    return {"job_id": job["id"], "estimate": round(panel_seconds(req.steps), 1)}
+
+
 # ---------------------------------------------------------------- 起動
 def load_models_bg():
+    def emit(p, eta, msg):
+        STATE["load_progress"] = p
+        STATE["load_eta"] = eta
+        if msg:
+            STATE["load_message"] = msg
+
+    tr = Tracker(emit)
+    # 目安（GPUが分かった時点で直す）
+    tr.add("gpu", 3, timed=True).add("plan", 3, timed=True).add("dl", 60)
+    tr.add("load_sd", 40, timed=True).add("load_ipa", 8, timed=True)
+    tr.add("load_llm", 60, timed=True).add("to_gpu", 10, timed=True)
     try:
         if MOCK:
             STATE["gpu"] = "MOCK"
-            time.sleep(0.5)
+            STATE["profile"] = "large"
+            tr.stage("gpu", "GPUを確認しています")
+            mock_sleep(0.3)
+            tr.set_prior("dl", 4 * MOCK_SPEED)
+            for key, msg, sec in [("dl", "モデルをダウンロード中（デモ）", 4.0),
+                                  ("load_sd", "画像モデルを読み込み中（デモ）", 1.5),
+                                  ("load_ipa", "画風参照モデルを読み込み中（デモ）", 0.5),
+                                  ("load_llm", "言語モデルを読み込み中（デモ）", 1.5),
+                                  ("to_gpu", "GPUに載せています（デモ）", 0.5)]:
+                tr.stage(key, msg)
+                mock_sleep(sec, tr if key == "dl" else None)
         else:
-            MODELS.load()
+            MODELS.load(tr)
+        tr.close("準備完了")
         STATE["load_message"] = "準備完了"
     except Exception as e:
         traceback.print_exc()
+        tr.close("読み込み失敗")
         STATE["load_error"] = str(e)
         STATE["load_message"] = "読み込み失敗"
     finally:
