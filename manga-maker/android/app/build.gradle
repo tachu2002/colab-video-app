@@ -1,0 +1,49 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "com.tachu.mangamaker"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.tachu.mangamaker"
+        minSdk 29
+        targetSdk 35
+        versionCode Integer.parseInt(System.getenv("VERSION_CODE") ?: "1")
+        versionName "1.0." + (System.getenv("VERSION_CODE") ?: "1")
+    }
+
+    // 同じ鍵で署名して、上書きインストールできるようにする（個人利用向け）
+    signingConfigs {
+        personal {
+            storeFile file("../keystore/manga-maker.jks")
+            storePassword "mangamaker"
+            keyAlias "mangamaker"
+            keyPassword "mangamaker"
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.personal
+        }
+        debug {
+            signingConfig signingConfigs.personal
+        }
+    }
+
+    // 画面（HTML）は ../../www をそのまま同梱する
+    sourceSets {
+        main.assets.srcDir "../../www"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation "androidx.webkit:webkit:1.12.1"
+}

@@ -1,0 +1,45 @@
+name: 漫画メーカー APK ビルド
+
+on:
+  push:
+    paths:
+      - "manga-maker/www/**"
+      - "manga-maker/android/**"
+      - ".github/workflows/manga-maker-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: APK を作る
+        working-directory: manga-maker/android
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+        run: gradle --no-daemon assembleRelease
+      - name: 名前をそろえる
+        run: cp manga-maker/android/app/build/outputs/apk/release/app-release.apk manga-maker.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manga-maker-apk
+          path: manga-maker.apk
+      - name: リリースに置く（スマホから直接ダウンロードできるように）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: manga-maker-latest
+          name: 漫画メーカー（最新版）
+          body: "スマホでこのページを開き、manga-maker.apk をダウンロードしてインストールしてください。ビルド番号 ${{ github.run_number }}"
+          files: manga-maker.apk
+          make_latest: false
+          prerelease: true

@@ -6,3 +6,4 @@ build/
 .idea/
 android/
 ios/
+!/manga-maker/android/

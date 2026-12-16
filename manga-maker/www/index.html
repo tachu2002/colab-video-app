@@ -1,0 +1,1165 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#16161d">
+<title>漫画メーカー</title>
+<meta name="claude:search" content="あらすじと参考画像から4コマや複数ページの漫画を作るスマホ向けアプリの画面。Colabの画像生成サーバーにつなぎ、ネーム（コマ割りとセリフ）を直してからコマを描き、縦書きの吹き出し付きのページに仕上げて保存する。サーバーなしで流れを試せるデモモードつき。">
+<style>
+:root{
+  --bg:#16161d; --panel:#21212b; --panel2:#2a2a36; --line:#383848; --text:#f1f1f5; --sub:#a6a6b8;
+  --accent:#ff7a59; --accent2:#ffb199; --ok:#4fd18b; --warn:#ffcc4d; --ng:#ff5d6c;
+  --r:14px; --ease:cubic-bezier(.2,.8,.2,1);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);font-family:"Noto Sans JP","Noto Sans CJK JP","Hiragino Sans",system-ui,sans-serif;font-size:15px}
+body{padding-bottom:calc(74px + env(safe-area-inset-bottom))}
+header{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:10px;padding:12px 16px;background:rgba(22,22,29,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+header h1{font-size:17px;margin:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--ng);flex:none;transition:background .3s}
+.dot.ok{background:var(--ok)} .dot.wait{background:var(--warn);animation:pulse 1.2s infinite}
+@keyframes pulse{50%{opacity:.35}}
+main{padding:14px 14px 30px;max-width:760px;margin:0 auto}
+section.view{display:none}
+section.view.active{display:block;animation:slideIn .3s var(--ease)}
+@keyframes slideIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin-bottom:14px}
+.card h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+.card h2 .n{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:var(--accent);color:#1b1b1b;font-size:12px;font-weight:700}
+.hint{color:var(--sub);font-size:12.5px;line-height:1.6;margin:6px 0 0}
+label.f{display:block;font-size:13px;color:var(--sub);margin:10px 0 5px}
+input[type=text],input[type=url],input[type=number],textarea,select{width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:11px 12px;font:inherit;outline:none;transition:border-color .2s,box-shadow .2s}
+input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(255,122,89,.18)}
+textarea{resize:vertical;min-height:90px;line-height:1.6}
+.row{display:flex;gap:8px;align-items:center}
+.row>*{min-width:0}
+.grow{flex:1}
+button{font:inherit;color:inherit;border:none;cursor:pointer}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:12px 16px;border-radius:12px;background:var(--panel2);border:1px solid var(--line);font-weight:600;transition:transform .12s var(--ease),background .2s,opacity .2s;user-select:none}
+.btn:active{transform:scale(.96)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#1d1310}
+.btn.block{width:100%}
+.btn.small{padding:7px 11px;font-size:13px;border-radius:10px}
+.btn.ghost{background:transparent}
+.btn.danger{color:var(--ng)}
+.btn:disabled{opacity:.45;pointer-events:none}
+@media (hover:hover){.btn:hover{transform:scale(1.02)}}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{padding:9px 14px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);font-weight:600;transition:all .2s var(--ease)}
+.chip:active{transform:scale(.95)}
+.chip.on{background:var(--accent);border-color:var(--accent);color:#1d1310}
+.thumbs{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:8px}
+.thumb{position:relative;aspect-ratio:1;border-radius:10px;overflow:hidden;background:var(--panel2);animation:popIn .25s var(--ease)}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb .x{position:absolute;top:4px;right:4px;width:26px;height:26px;border-radius:50%;background:rgba(0,0,0,.65);color:#fff;font-size:15px;line-height:26px;text-align:center}
+.thumb.add{display:grid;place-items:center;border:2px dashed var(--line);background:transparent;color:var(--sub);font-size:28px}
+@keyframes popIn{from{opacity:0;transform:scale(.85)}to{opacity:1;transform:none}}
+.slider{width:100%;accent-color:var(--accent)}
+.status{display:flex;gap:12px;align-items:center;padding:12px;border-radius:12px;background:var(--panel2);margin-top:12px}
+.status .big{font-weight:700}
+.skeleton{background:linear-gradient(90deg,#2a2a36 25%,#353545 37%,#2a2a36 63%);background-size:400% 100%;animation:shimmer 1.3s infinite;border-radius:8px}
+@keyframes shimmer{from{background-position:100% 0}to{background-position:0 0}}
+.sk-line{height:12px;margin:6px 0}
+/* bottom nav */
+nav.tabs{position:fixed;left:0;right:0;bottom:0;z-index:30;display:grid;grid-template-columns:repeat(4,1fr);background:rgba(28,28,37,.97);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+nav.tabs button{background:none;padding:9px 0 10px;color:var(--sub);font-size:11.5px;display:flex;flex-direction:column;align-items:center;gap:3px;transition:color .2s}
+nav.tabs button svg{width:23px;height:23px;transition:transform .2s var(--ease)}
+nav.tabs button.on{color:var(--accent)}
+nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
+/* progress */
+.progress{height:10px;border-radius:99px;background:var(--panel2);overflow:hidden;margin:10px 0 6px}
+.progress>i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:99px;transition:width .4s var(--ease)}
+.progress.indet>i{width:35%;animation:indet 1.2s infinite var(--ease)}
+@keyframes indet{from{transform:translateX(-110%)}to{transform:translateX(300%)}}
+.spinner{width:18px;height:18px;border:3px solid rgba(255,255,255,.2);border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite;flex:none}
+@keyframes spin{to{transform:rotate(360deg)}}
+/* toast */
+#toasts{position:fixed;top:calc(10px + env(safe-area-inset-top));left:0;right:0;z-index:100;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none}
+.toast{max-width:92%;background:#2f2f3d;border:1px solid var(--line);border-left:4px solid var(--accent);padding:11px 14px;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.4);animation:toastIn .3s var(--ease);font-size:14px}
+.toast.ok{border-left-color:var(--ok)} .toast.ng{border-left-color:var(--ng)}
+.toast.out{animation:toastOut .3s var(--ease) forwards}
+@keyframes toastIn{from{opacity:0;transform:translateY(-16px)}to{opacity:1;transform:none}}
+@keyframes toastOut{to{opacity:0;transform:translateY(-16px)}}
+.shake{animation:shake .4s}
+@keyframes shake{20%,60%{transform:translateX(-7px)}40%,80%{transform:translateX(7px)}}
+/* modal / sheet */
+.backdrop{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.55);display:none;animation:fade .2s}
+.backdrop.show{display:block}
+@keyframes fade{from{opacity:0}}
+.modal{position:fixed;z-index:61;left:50%;top:50%;transform:translate(-50%,-50%);width:min(90vw,420px);background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:18px;display:none;animation:modalIn .25s var(--ease)}
+.modal.show{display:block}
+@keyframes modalIn{from{opacity:0;transform:translate(-50%,-46%) scale(.96)}}
+.sheet{position:fixed;z-index:61;left:0;right:0;bottom:0;background:var(--panel);border-top-left-radius:20px;border-top-right-radius:20px;border:1px solid var(--line);padding:10px 16px calc(18px + env(safe-area-inset-bottom));max-height:85vh;overflow:auto;transform:translateY(105%);transition:transform .3s var(--ease)}
+.sheet.show{transform:none}
+.sheet .grip{width:40px;height:5px;border-radius:9px;background:var(--line);margin:0 auto 12px}
+/* accordion */
+.acc>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;font-weight:700}
+.acc>summary::-webkit-details-marker{display:none}
+.acc>summary .arrow{margin-left:auto;transition:transform .25s var(--ease);color:var(--sub)}
+.acc[open]>summary .arrow{transform:rotate(90deg)}
+.acc .acc-body{animation:accOpen .25s var(--ease)}
+@keyframes accOpen{from{opacity:0;transform:translateY(-6px)}}
+/* storyboard */
+.panel-item{border:1px solid var(--line);border-radius:12px;padding:10px;margin-top:10px;background:var(--panel2);animation:slideDown .25s var(--ease)}
+.panel-item .ph{display:flex;gap:10px;align-items:flex-start}
+.panel-item .pthumb{width:64px;height:64px;border-radius:8px;flex:none;background:#333 center/cover no-repeat;border:1px solid var(--line)}
+.panel-item .pthumb.empty{background-image:none}
+.dlg{display:grid;grid-template-columns:78px 78px 1fr 30px;gap:6px;margin-top:6px;animation:slideDown .2s var(--ease)}
+.dlg.removing{animation:fadeOut .2s forwards}
+.dlg input,.dlg select{padding:8px;font-size:13.5px}
+@keyframes slideDown{from{opacity:0;transform:translateY(-8px)}}
+@keyframes fadeOut{to{opacity:0;transform:translateX(20px)}}
+.mini{font-size:12px;color:var(--sub)}
+.tag{display:inline-block;padding:2px 8px;border-radius:99px;background:#3a3a4a;font-size:11.5px;color:var(--sub);margin-right:4px}
+/* pages */
+.page-wrap{background:#fff;border-radius:6px;overflow:hidden;margin-bottom:10px;box-shadow:0 6px 20px rgba(0,0,0,.35);animation:popIn .3s var(--ease);touch-action:pan-y}
+.page-wrap canvas{width:100%;display:block}
+.page-bar{display:flex;align-items:center;gap:8px;margin:0 0 22px}
+.empty-state{text-align:center;color:var(--sub);padding:40px 10px;line-height:1.8}
+.check{width:54px;height:54px;margin:0 auto 6px;display:block}
+.check circle{stroke:var(--ok);stroke-width:4;fill:none;stroke-dasharray:160;stroke-dashoffset:160;animation:draw .5s forwards}
+.check path{stroke:var(--ok);stroke-width:5;fill:none;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:50;stroke-dashoffset:50;animation:draw .35s .45s forwards}
+.bounce{animation:bounce .5s .7s}
+@keyframes draw{to{stroke-dashoffset:0}}
+@keyframes bounce{40%{transform:scale(1.12)}70%{transform:scale(.96)}}
+.sticky-gen{position:sticky;bottom:calc(66px + env(safe-area-inset-bottom));z-index:10}
+@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="connDot"></span>
+  <h1 id="hdrTitle">漫画メーカー</h1>
+  <button class="btn small ghost" id="btnNew">新しく作る</button>
+</header>
+<div id="toasts"></div>
+
+<main>
+<!-- ============ 接続 ============ -->
+<section class="view" id="v-conn">
+  <div class="card">
+    <h2><span class="n">1</span>Colab とつなぐ</h2>
+    <p class="hint">Colab で「漫画メーカー サーバー」ノートブックを動かし、最後に出るアドレスを貼り付けてください。L4 でも T4 でも動きます。</p>
+    <label class="f">サーバーのアドレス</label>
+    <div class="row">
+      <input type="url" id="srvUrl" class="grow" placeholder="https://〜.trycloudflare.com" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button class="btn" id="btnPaste">貼り付け</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn primary grow" id="btnConnect">接続する</button>
+    </div>
+    <div class="status" id="connStatus" style="display:none"></div>
+  </div>
+  <div class="card">
+    <h2>デモモード</h2>
+    <p class="hint">サーバーなしで画面の流れだけ試せます（絵は仮の図形になります）。</p>
+    <div class="row" style="margin-top:8px">
+      <button class="chip" id="btnDemo">デモモードを使う</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>使い方のながれ</h2>
+    <p class="hint">① 接続 → ② 「作る」で参考画像・形式・あらすじを入れる → ③ 「ネーム」でコマとセリフを直す → ④ 「漫画」で仕上がりを見て保存。描いた絵はこの端末に残るので、接続が切れても続きから描けます。</p>
+  </div>
+</section>
+
+<!-- ============ 作る ============ -->
+<section class="view" id="v-make">
+  <div class="card">
+    <h2><span class="n">1</span>参考画像（画風のお手本）</h2>
+    <p class="hint">真似したい絵柄の画像を1〜8枚。同じ作品・同じ作者の絵をまとめて入れるほど画風が安定します。登場人物の絵を入れると見た目も寄せます。</p>
+    <div class="thumbs" id="refThumbs"></div>
+    <input type="file" id="fileRef" accept="image/*" multiple hidden>
+    <label class="f">補足（任意）</label>
+    <input type="text" id="refNotes" placeholder="例：左の女の子は「ミナ」、黒髪の男の子は「ソウタ」">
+  </div>
+
+  <div class="card">
+    <h2><span class="n">2</span>形式とコマ数</h2>
+    <div class="chips" id="fmtChips">
+      <button class="chip" data-fmt="yonkoma" data-count="1">4コマ</button>
+      <button class="chip" data-fmt="pages" data-count="10">10ページ</button>
+      <button class="chip" data-fmt="pages" data-count="20">20ページ</button>
+      <button class="chip" data-fmt="custom">その他</button>
+    </div>
+    <div class="row" id="countRow" style="margin-top:10px">
+      <label class="mini" id="countLabel" style="white-space:nowrap">本数</label>
+      <input type="number" id="countInput" min="1" max="40" value="1" style="width:90px">
+      <span class="mini" id="countHint"></span>
+    </div>
+    <div id="customRow" style="display:none;margin-top:8px">
+      <div class="chips">
+        <button class="chip" data-sub="yonkoma">4コマを複数本</button>
+        <button class="chip" data-sub="pages">ページ数を指定</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">3</span>画風の写し方</h2>
+    <div class="chips" id="modeChips">
+      <button class="chip" data-mode="style">画風だけ</button>
+      <button class="chip" data-mode="style_layout">画風＋描き込み</button>
+      <button class="chip" data-mode="full">画風＋キャラの見た目</button>
+    </div>
+    <label class="f">参考画像の効き具合 <b id="strengthVal">0.8</b></label>
+    <input type="range" class="slider" id="strength" min="0.3" max="1.2" step="0.05" value="0.8">
+    <label class="f">色</label>
+    <div class="chips" id="colorChips">
+      <button class="chip" data-color="auto">参考画像に合わせる</button>
+      <button class="chip" data-color="mono">白黒</button>
+      <button class="chip" data-color="color">カラー</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">4</span>あらすじ</h2>
+    <textarea id="synopsis" rows="7" placeholder="例：転校生のミナは、屋上で毎日パンを食べている無口な男子ソウタが気になる。ある日、ソウタのパンをカラスが奪い……"></textarea>
+    <p class="hint">登場人物の名前・性格・結末まで書くと、コマ割りとセリフが良くなります。</p>
+  </div>
+
+  <button class="btn primary block" id="btnPlan">ネームを作る</button>
+  <div class="card" id="planProgress" style="display:none;margin-top:14px">
+    <div class="row"><div class="spinner"></div><b id="planMsg">準備中</b></div>
+    <div class="progress" id="planBar"><i></i></div>
+  </div>
+</section>
+
+<!-- ============ ネーム ============ -->
+<section class="view" id="v-story">
+  <div id="storyEmpty" class="empty-state">まだネームがありません。<br>「作る」タブであらすじを入れて「ネームを作る」を押してください。</div>
+  <div id="storyBody" style="display:none">
+    <div class="card">
+      <label class="f" style="margin-top:0">タイトル</label>
+      <input type="text" id="sbTitle">
+    </div>
+    <details class="card acc" id="analysisCard">
+      <summary>画風と登場人物の設定<span class="arrow">▶</span></summary>
+      <div class="acc-body">
+        <p class="hint" id="styleJa"></p>
+        <label class="f">画風のタグ（英語）</label>
+        <input type="text" id="styleTags">
+        <div id="charList"></div>
+        <button class="btn small" id="btnAddChar" style="margin-top:10px">＋ 人物を追加</button>
+      </div>
+    </details>
+    <div id="pageList"></div>
+    <div class="card sticky-gen" id="genCard">
+      <div class="row">
+        <button class="btn primary grow" id="btnGen">全部のコマを描く</button>
+        <button class="btn danger" id="btnStop" style="display:none">中止</button>
+      </div>
+      <div id="genInfo" style="display:none">
+        <div class="progress" id="genBar"><i></i></div>
+        <div class="mini" id="genMsg"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 漫画 ============ -->
+<section class="view" id="v-manga">
+  <div id="mangaEmpty" class="empty-state">まだ漫画がありません。<br>ネームを作ってコマを描くと、ここにページが並びます。</div>
+  <div id="mangaBody" style="display:none">
+    <div class="row" style="margin-bottom:12px">
+      <button class="btn primary grow" id="btnSaveAll">全ページを保存</button>
+    </div>
+    <p class="hint" style="margin:0 0 12px">吹き出しは指で動かせます。コマをタップすると描き直しやセリフの変更ができます。</p>
+    <div id="pagesView"></div>
+  </div>
+</section>
+</main>
+
+<nav class="tabs" id="tabs">
+  <button data-v="conn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 15l6-6"/><path d="M11 6l1.5-1.5a4.2 4.2 0 016 6L17 12"/><path d="M13 18l-1.5 1.5a4.2 4.2 0 01-6-6L7 12"/></svg>接続</button>
+  <button data-v="make"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"/></svg>作る</button>
+  <button data-v="story"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 10h18M12 10v11"/></svg>ネーム</button>
+  <button data-v="manga"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 5h7a3 3 0 013 3v12a2.5 2.5 0 00-2.5-2.5H2z"/><path d="M22 5h-7a3 3 0 00-3 3v12a2.5 2.5 0 012.5-2.5H22z"/></svg>漫画</button>
+</nav>
+
+<div class="backdrop" id="backdrop"></div>
+<div class="modal" id="modal">
+  <div id="modalText" style="line-height:1.7;margin-bottom:16px"></div>
+  <div class="row"><button class="btn grow" id="modalNo">やめる</button><button class="btn primary grow" id="modalYes">OK</button></div>
+</div>
+<div class="sheet" id="sheet"><div class="grip"></div><div id="sheetBody"></div></div>
+
+<script>
+"use strict";
+/* =====================================================================
+   漫画メーカー（Android WebView / ブラウザ共通）
+   ===================================================================== */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const Bridge = window.Android || null;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+/* ---------------- トースト / シェイク / モーダル ---------------- */
+function toast(msg, type = "", ms = 2800) {
+  const t = document.createElement("div");
+  t.className = "toast " + type; t.textContent = msg;
+  $("#toasts").appendChild(t);
+  setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 320); }, ms);
+}
+function shake(el) { el.classList.remove("shake"); void el.offsetWidth; el.classList.add("shake"); }
+function confirmModal(html, yes = "OK") {
+  return new Promise(res => {
+    $("#modalText").innerHTML = html; $("#modalYes").textContent = yes;
+    $("#backdrop").classList.add("show"); $("#modal").classList.add("show");
+    const done = v => { $("#backdrop").classList.remove("show"); $("#modal").classList.remove("show");
+      $("#modalYes").onclick = $("#modalNo").onclick = null; res(v); };
+    $("#modalYes").onclick = () => done(true); $("#modalNo").onclick = () => done(false);
+  });
+}
+function openSheet(html) {
+  $("#sheetBody").innerHTML = html;
+  $("#backdrop").classList.add("show"); $("#sheet").classList.add("show");
+  $("#backdrop").onclick = closeSheet;
+}
+function closeSheet() { $("#sheet").classList.remove("show"); $("#backdrop").classList.remove("show"); $("#backdrop").onclick = null; }
+
+/* ---------------- 保存（IndexedDB） ---------------- */
+const DB = {
+  db: null,
+  open() {
+    return new Promise((res, rej) => {
+      const r = indexedDB.open("manga-maker", 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore("kv"); r.result.createObjectStore("img"); };
+      r.onsuccess = () => { this.db = r.result; res(); };
+      r.onerror = () => rej(r.error);
+    });
+  },
+  tx(store, mode, fn) {
+    return new Promise((res, rej) => {
+      const t = this.db.transaction(store, mode); const s = t.objectStore(store);
+      const q = fn(s); t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error);
+    });
+  },
+  get(store, k) { return this.tx(store, "readonly", s => s.get(k)); },
+  put(store, k, v) { return this.tx(store, "readwrite", s => s.put(v, k)); },
+  del(store, k) { return this.tx(store, "readwrite", s => s.delete(k)); },
+  clear(store) { return this.tx(store, "readwrite", s => s.clear()); },
+};
+const IMG = new Map(); // key -> HTMLImageElement（読み込み済み）
+async function loadImgKey(key) {
+  if (!key) return null;
+  if (IMG.has(key)) return IMG.get(key);
+  const url = await DB.get("img", key);
+  if (!url) return null;
+  const im = await dataUrlToImage(url); IMG.set(key, im); return im;
+}
+function dataUrlToImage(url) {
+  return new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
+}
+
+/* ---------------- 状態 ---------------- */
+const DEFAULT_PROJECT = () => ({
+  format: "yonkoma", count: 1, fmtChip: "yonkoma1",
+  mode: "style", strength: 0.8, color: "auto",
+  synopsis: "", notes: "", refs: [], refsSig: "",
+  analysis: null, storyboard: null, seedBase: Math.floor(Math.random() * 1e9),
+});
+let P = DEFAULT_PROJECT();
+let S = { url: "", demo: false };
+let server = { ok: false, info: null, refId: null };
+let saveTimer = null;
+function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(() => DB.put("kv", "project", P), 400); }
+function saveSettings() { DB.put("kv", "settings", S); }
+
+/* ---------------- サーバー通信 ---------------- */
+async function http(path, body, timeout = 60000) {
+  if (S.demo) return Demo.call(path, body);
+  if (!S.url) throw new Error("サーバーのアドレスが未設定です");
+  const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), timeout);
+  try {
+    const r = await fetch(S.url.replace(/\/+$/, "") + path, {
+      method: body ? "POST" : "GET", signal: ctl.signal,
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    let data = null; try { data = await r.json(); } catch (_) {}
+    if (!r.ok) { const e = new Error((data && data.detail) || `エラー（${r.status}）`); e.status = r.status; throw e; }
+    return data;
+  } catch (e) {
+    if (e.name === "AbortError") { const x = new Error("サーバーの応答がありません"); x.net = true; throw x; }
+    if (e instanceof TypeError) { const x = new Error("サーバーにつながりません"); x.net = true; throw x; }
+    throw e;
+  } finally { clearTimeout(tm); }
+}
+async function waitJob(jobId, onProgress) {
+  let fails = 0;
+  while (true) {
+    await sleep(S.demo ? 400 : 1500);
+    let j;
+    try { j = await http("/job/" + jobId, null, 20000); fails = 0; }
+    catch (e) { if (e.net && ++fails < 8) continue; throw e; }
+    onProgress && onProgress(j);
+    if (j.status === "done") return j.result;
+    if (j.status === "error") throw new Error(j.error || "失敗しました");
+  }
+}
+
+/* ---------------- 接続 ---------------- */
+let healthTimer = null;
+function setDot(state) { const d = $("#connDot"); d.className = "dot" + (state === "ok" ? " ok" : state === "wait" ? " wait" : ""); }
+function renderConnStatus(h, err) {
+  const box = $("#connStatus"); box.style.display = "flex";
+  if (err) { box.innerHTML = `<span style="font-size:20px">⚠️</span><div><div class="big">つながりません</div><div class="mini">${esc(err)}</div></div>`; return; }
+  if (!h) { box.innerHTML = `<div class="grow"><div class="skeleton sk-line" style="width:60%"></div><div class="skeleton sk-line" style="width:85%"></div></div>`; return; }
+  if (h.error) { box.innerHTML = `<span style="font-size:20px">❌</span><div><div class="big">サーバーでエラー</div><div class="mini">${esc(h.error)}</div></div>`; return; }
+  if (h.loading) { box.innerHTML = `<div class="spinner"></div><div><div class="big">準備中…</div><div class="mini">${esc(h.message)}（初回は5〜10分）</div></div>`; return; }
+  const prof = h.profile === "small" ? "省メモリ設定（T4向け）" : h.profile === "large" ? "高品質設定（L4向け）" : "";
+  box.innerHTML = `<svg class="check bounce" viewBox="0 0 54 54" style="width:34px;height:34px;margin:0"><circle cx="27" cy="27" r="24"/><path d="M16 28l7 7 15-16"/></svg><div><div class="big">${h.mock || S.demo ? "デモで接続中" : "接続しました"}</div><div class="mini">${esc(h.gpu || "")} ${prof}</div></div>`;
+}
+async function connect(silent = false) {
+  clearTimeout(healthTimer);
+  if (!S.demo) {
+    const url = $("#srvUrl").value.trim();
+    if (!/^https?:\/\/.+/.test(url)) { if (!silent) { shake($("#srvUrl")); toast("アドレスを入れてください", "ng"); } return; }
+    S.url = url; saveSettings();
+  }
+  setDot("wait"); renderConnStatus(null);
+  try {
+    const h = await http("/health", null, 15000);
+    server.info = h; renderConnStatus(h);
+    if (h.ok) { server.ok = true; setDot("ok"); if (!silent) toast(S.demo ? "デモモードで動いています" : "接続しました", "ok"); }
+    else { server.ok = false; setDot(h.error ? "" : "wait"); if (!h.error) healthTimer = setTimeout(() => connect(true), 5000); }
+  } catch (e) {
+    server.ok = false; setDot(""); renderConnStatus(null, e.message);
+    if (!silent) toast(e.message, "ng");
+  }
+}
+async function pasteUrl() {
+  let t = "";
+  try { t = Bridge && Bridge.readClipboard ? Bridge.readClipboard() : await navigator.clipboard.readText(); } catch (_) {}
+  const m = (t || "").match(/https:\/\/[^\s"'<>]+/);
+  if (m) { $("#srvUrl").value = m[0]; toast("貼り付けました"); connect(); }
+  else { shake($("#srvUrl")); toast("コピーされたアドレスが見つかりません", "ng"); }
+}
+
+/* ---------------- 参考画像 ---------------- */
+function fileToDataUrl(file, max = 1024) {
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = async () => {
+      try {
+        const im = await dataUrlToImage(fr.result);
+        const s = Math.min(1, max / Math.max(im.width, im.height));
+        const c = document.createElement("canvas"); c.width = Math.round(im.width * s); c.height = Math.round(im.height * s);
+        const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height); x.drawImage(im, 0, 0, c.width, c.height);
+        res(c.toDataURL("image/jpeg", 0.9));
+      } catch (e) { rej(e); }
+    };
+    fr.onerror = rej; fr.readAsDataURL(file);
+  });
+}
+function refsSig() { return P.refs.map(r => r.id).join(","); }
+function renderRefs() {
+  const box = $("#refThumbs"); box.innerHTML = "";
+  P.refs.forEach((r, i) => {
+    const d = document.createElement("div"); d.className = "thumb";
+    d.innerHTML = `<img src="${r.url}" alt=""><button class="x" aria-label="削除">×</button>`;
+    d.querySelector(".x").onclick = () => { P.refs.splice(i, 1); P.analysis = null; renderRefs(); saveSoon(); };
+    box.appendChild(d);
+  });
+  if (P.refs.length < 8) {
+    const a = document.createElement("button"); a.className = "thumb add"; a.textContent = "＋";
+    a.onclick = () => $("#fileRef").click(); box.appendChild(a);
+  }
+}
+async function addRefFiles(files) {
+  for (const f of [...files].slice(0, 8 - P.refs.length)) {
+    try { P.refs.push({ id: Math.random().toString(36).slice(2, 10), url: await fileToDataUrl(f) }); }
+    catch (e) { toast("画像を読めませんでした", "ng"); }
+  }
+  P.analysis = null; renderRefs(); saveSoon();
+}
+
+/* ---------------- 作る画面 ---------------- */
+function renderMake() {
+  $$("#fmtChips .chip").forEach(c => c.classList.toggle("on", chipKey(c) === P.fmtChip));
+  const custom = P.fmtChip === "custom";
+  $("#customRow").style.display = custom ? "block" : "none";
+  $$("#customRow .chip").forEach(c => c.classList.toggle("on", c.dataset.sub === P.format));
+  $("#countInput").value = P.count;
+  $("#countLabel").textContent = P.format === "yonkoma" ? "本数" : "ページ数";
+  $("#countHint").textContent = P.format === "yonkoma" ? `（4コマ × ${P.count}本 = ${P.count * 4}コマ）` : `（目安 ${P.count * 4}〜${P.count * 5}コマ）`;
+  $$("#modeChips .chip").forEach(c => c.classList.toggle("on", c.dataset.mode === P.mode));
+  $$("#colorChips .chip").forEach(c => c.classList.toggle("on", c.dataset.color === P.color));
+  $("#strength").value = P.strength; $("#strengthVal").textContent = Number(P.strength).toFixed(2);
+  $("#synopsis").value = P.synopsis; $("#refNotes").value = P.notes;
+}
+function chipKey(c) { return c.dataset.fmt === "custom" ? "custom" : c.dataset.fmt + c.dataset.count; }
+
+async function makePlan() {
+  if (!P.synopsis.trim()) { shake($("#synopsis")); toast("あらすじを入れてください", "ng"); return; }
+  if (!server.ok) { toast("先にサーバーに接続してください", "ng"); showView("conn"); return; }
+  if (P.storyboard && !(await confirmModal("今のネームと描いた絵を作り直します。よろしいですか？", "作り直す"))) return;
+  const btn = $("#btnPlan"); btn.disabled = true;
+  const box = $("#planProgress"); box.style.display = "block";
+  const bar = $("#planBar"); const msg = $("#planMsg");
+  const setP = (p, m) => { bar.classList.toggle("indet", p == null); bar.firstElementChild.style.width = p == null ? "" : Math.round(p * 100) + "%"; if (m) msg.textContent = m; };
+  keepAwake(true);
+  try {
+    if (P.refs.length && (!P.analysis || P.refsSig !== refsSig())) {
+      setP(null, "参考画像を細かく観察しています");
+      const r = await http("/analyze", { images: P.refs.map(x => x.url), notes: P.notes }, 120000);
+      const res = await waitJob(r.job_id, j => setP(null, j.message));
+      P.analysis = res; P.refsSig = refsSig(); server.refId = res.ref_id; saveSoon();
+    }
+    const a = P.analysis || {};
+    setP(0, "全体の構成を考えています");
+    const r = await http("/plan", {
+      synopsis: P.synopsis, format: P.format, count: P.count,
+      characters: a.characters || [], style_ja: a.style_ja || "",
+    }, 60000);
+    const sb = await waitJob(r.job_id, j => setP(j.progress, j.message));
+    // 古い絵を消す
+    await DB.clear("img"); IMG.clear();
+    sb.pages.forEach(pg => pg.panels.forEach(p => { p.img = null; p.seed = null; p.bubbles = []; }));
+    P.storyboard = sb; saveSoon();
+    toast("ネームができました", "ok");
+    renderStory(); renderManga(); showView("story");
+  } catch (e) {
+    toast(e.message, "ng", 5000);
+  } finally {
+    btn.disabled = false; box.style.display = "none"; keepAwake(false);
+  }
+}
+
+/* ---------------- ネーム画面 ---------------- */
+const KIND = { speech: "会話", thought: "心の声", shout: "叫び", narration: "ナレ" };
+const SIZE = { large: "大", medium: "中", small: "小" };
+function renderStory() {
+  const sb = P.storyboard;
+  $("#storyEmpty").style.display = sb ? "none" : "block";
+  $("#storyBody").style.display = sb ? "block" : "none";
+  $("#hdrTitle").textContent = sb ? sb.title || "漫画メーカー" : "漫画メーカー";
+  if (!sb) return;
+  $("#sbTitle").value = sb.title || "";
+  const a = P.analysis || (P.analysis = { characters: [], style_tags: "", style_ja: "", monochrome: true });
+  $("#styleJa").textContent = a.style_ja || (P.refs.length ? "" : "参考画像なしで作っています。");
+  $("#styleTags").value = a.style_tags || "";
+  renderChars();
+  const list = $("#pageList"); list.innerHTML = "";
+  const unit = sb.format === "yonkoma" ? "本目" : "ページ";
+  sb.pages.forEach((pg, pi) => {
+    const det = document.createElement("details"); det.className = "card acc"; det.open = pi === 0;
+    const done = pg.panels.filter(p => p.img).length;
+    det.innerHTML = `<summary>${pi + 1}${unit}<span class="tag">${pg.panels.length}コマ</span><span class="tag" data-done>${done}/${pg.panels.length} 描画済み</span><span class="arrow">▶</span></summary>
+      <div class="acc-body"><p class="hint">${esc(pg.summary || "")}</p><div data-panels></div>
+      ${sb.format === "yonkoma" ? "" : `<button class="btn small" data-addpanel style="margin-top:10px">＋ コマを追加</button>`}</div>`;
+    const pbox = det.querySelector("[data-panels]");
+    pg.panels.forEach((p, ci) => pbox.appendChild(panelEditor(pi, ci)));
+    const add = det.querySelector("[data-addpanel]");
+    if (add) add.onclick = () => { pg.panels.push({ size: "medium", shot_ja: "", characters: [], prompt: "", dialogue: [], sfx: "", img: null, bubbles: [] }); saveSoon(); renderStory(); renderManga(); };
+    list.appendChild(det);
+  });
+}
+function panelEditor(pi, ci) {
+  const sb = P.storyboard; const p = sb.pages[pi].panels[ci];
+  const el = document.createElement("div"); el.className = "panel-item"; el.dataset.key = pi + "-" + ci;
+  el.innerHTML = `
+    <div class="ph">
+      <div class="pthumb empty" data-thumb></div>
+      <div class="grow">
+        <div class="row" style="justify-content:space-between">
+          <b>コマ ${ci + 1}</b>
+          <div class="row">
+            <select data-f="size" style="width:auto;padding:6px 8px">${Object.entries(SIZE).map(([k, v]) => `<option value="${k}" ${p.size === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+            <button class="btn small" data-redraw>${p.img ? "描き直す" : "描く"}</button>
+            ${sb.format === "yonkoma" ? "" : `<button class="btn small ghost danger" data-del>削除</button>`}
+          </div>
+        </div>
+        <textarea data-f="shot_ja" rows="2" style="min-height:52px;margin-top:6px" placeholder="構図・内容">${esc(p.shot_ja)}</textarea>
+      </div>
+    </div>
+    <details class="acc" style="margin-top:6px"><summary class="mini">絵の指示（英語）・人物・擬音<span class="arrow">▶</span></summary>
+      <div class="acc-body">
+        <input type="text" data-f="prompt" style="margin-top:6px;font-size:13px" value="${esc(p.prompt)}" placeholder="1girl, smile, classroom">
+        <input type="text" data-f="characters" style="margin-top:6px;font-size:13px" value="${esc((p.characters || []).join("、"))}" placeholder="登場人物（、で区切る）">
+        <input type="text" data-f="sfx" style="margin-top:6px;font-size:13px" value="${esc(p.sfx)}" placeholder="擬音（ドン など）">
+      </div>
+    </details>
+    <div data-dlgs></div>
+    <button class="btn small ghost" data-adddlg style="margin-top:6px">＋ セリフ</button>`;
+  loadImgKey(p.img).then(im => { if (im) { const t = el.querySelector("[data-thumb]"); t.classList.remove("empty"); t.style.backgroundImage = `url(${im.src})`; } });
+  el.querySelectorAll("[data-f]").forEach(inp => {
+    inp.addEventListener("input", () => {
+      const f = inp.dataset.f;
+      p[f] = f === "characters" ? inp.value.split(/[、,，]/).map(s => s.trim()).filter(Boolean) : inp.value;
+      if (f === "size") renderManga();
+      saveSoon(); scheduleMangaRender();
+    });
+  });
+  const dbox = el.querySelector("[data-dlgs]");
+  const renderD = () => { dbox.innerHTML = ""; (p.dialogue || []).forEach((d, di) => dbox.appendChild(dlgRow(p, d, di, renderD))); };
+  renderD();
+  el.querySelector("[data-adddlg]").onclick = () => { (p.dialogue = p.dialogue || []).push({ speaker: (p.characters || [])[0] || "", kind: "speech", text: "" }); saveSoon(); renderD(); };
+  el.querySelector("[data-redraw]").onclick = () => drawPanels([[pi, ci]], true);
+  const del = el.querySelector("[data-del]");
+  if (del) del.onclick = async () => {
+    if (!(await confirmModal("このコマを削除しますか？", "削除"))) return;
+    sb.pages[pi].panels.splice(ci, 1);
+    if (!sb.pages[pi].panels.length) sb.pages.splice(pi, 1);
+    saveSoon(); renderStory(); renderManga();
+  };
+  return el;
+}
+function dlgRow(p, d, di, rerender) {
+  const r = document.createElement("div"); r.className = "dlg";
+  r.innerHTML = `<input type="text" value="${esc(d.speaker)}" placeholder="話す人">
+    <select>${Object.entries(KIND).map(([k, v]) => `<option value="${k}" ${d.kind === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+    <input type="text" value="${esc(d.text)}" placeholder="セリフ">
+    <button class="btn small ghost danger" aria-label="削除">×</button>`;
+  const [sp, kd, tx, del] = r.children;
+  sp.oninput = () => { d.speaker = sp.value; saveSoon(); };
+  kd.onchange = () => { d.kind = kd.value; saveSoon(); scheduleMangaRender(); };
+  tx.oninput = () => { d.text = tx.value; saveSoon(); scheduleMangaRender(); };
+  del.onclick = () => { r.classList.add("removing"); setTimeout(() => { p.dialogue.splice(di, 1); if (p.bubbles) p.bubbles.splice(di, 1); saveSoon(); rerender(); scheduleMangaRender(); }, 200); };
+  return r;
+}
+function renderChars() {
+  const a = P.analysis; const box = $("#charList"); box.innerHTML = "";
+  (a.characters || []).forEach((c, i) => {
+    const d = document.createElement("div"); d.className = "panel-item";
+    d.innerHTML = `<div class="row"><input type="text" value="${esc(c.name)}" placeholder="名前" class="grow">
+      <select style="width:96px">${["1girl", "1boy", "1other"].map(g => `<option ${c.gender_tag === g ? "selected" : ""} value="${g}">${{ "1girl": "女性", "1boy": "男性", "1other": "その他" }[g]}</option>`).join("")}</select>
+      <button class="btn small ghost danger">×</button></div>
+      <input type="text" style="margin-top:6px" value="${esc(c.look_ja || "")}" placeholder="見た目（日本語メモ）">
+      <input type="text" style="margin-top:6px;font-size:13px" value="${esc(c.look_tags || "")}" placeholder="見た目のタグ（英語）例: black hair, bob cut, school uniform">`;
+    const [name, gender, del] = d.querySelectorAll(".row > *");
+    name.oninput = () => { c.name = name.value; saveSoon(); };
+    gender.onchange = () => { c.gender_tag = gender.value; saveSoon(); };
+    d.querySelectorAll(":scope > input")[0].oninput = e => { c.look_ja = e.target.value; saveSoon(); };
+    d.querySelectorAll(":scope > input")[1].oninput = e => { c.look_tags = e.target.value; saveSoon(); };
+    del.onclick = () => { a.characters.splice(i, 1); saveSoon(); renderChars(); };
+    box.appendChild(d);
+  });
+}
+
+/* ---------------- コマの描画（サーバー） ---------------- */
+let genAbort = false, generating = false;
+function isMono() { return P.color === "mono" ? true : P.color === "color" ? false : (P.analysis ? P.analysis.monochrome !== false : true); }
+async function ensureRef() {
+  if (!P.refs.length) return null;
+  if (server.refId) return server.refId;
+  const r = await http("/refs", { images: P.refs.map(x => x.url) }, 120000);
+  server.refId = r.ref_id; return server.refId;
+}
+async function drawPanels(list, force = false) {
+  if (generating) { toast("描いている途中です"); return; }
+  if (!server.ok) { toast("先にサーバーに接続してください", "ng"); showView("conn"); return; }
+  const sb = P.storyboard; if (!sb) return;
+  const todo = list || [];
+  if (!list) sb.pages.forEach((pg, pi) => pg.panels.forEach((p, ci) => { if (!p.img) todo.push([pi, ci]); }));
+  if (!todo.length) { toast("すべてのコマが描けています", "ok"); return; }
+  generating = true; genAbort = false; keepAwake(true);
+  $("#btnGen").disabled = true; $("#btnStop").style.display = ""; $("#genInfo").style.display = "block";
+  const bar = $("#genBar").firstElementChild; const msg = $("#genMsg");
+  let done = 0; const t0 = Date.now();
+  const update = () => {
+    bar.style.width = Math.round(done / todo.length * 100) + "%";
+    let eta = "";
+    if (done > 0) { const sec = (Date.now() - t0) / 1000 / done * (todo.length - done); eta = sec > 60 ? `あと約${Math.ceil(sec / 60)}分` : `あと約${Math.ceil(sec)}秒`; }
+    msg.textContent = `${done} / ${todo.length} コマ　${eta}`;
+  };
+  update();
+  try {
+    for (const [pi, ci] of todo) {
+      if (genAbort) break;
+      const p = sb.pages[pi] && sb.pages[pi].panels[ci]; if (!p) { done++; continue; }
+      markPanelBusy(pi, ci, true);
+      const rect = panelRect(pi, ci);
+      const seed = force || p.seed == null ? (P.seedBase + pi * 101 + ci * 7 + (force ? Math.floor(Math.random() * 1e6) : 0)) % 2147483647 : p.seed;
+      const a = P.analysis || {};
+      const body = {
+        ref_id: null, prompt: p.prompt || p.shot_ja || "scenery", characters: p.characters || [],
+        character_defs: a.characters || [], style_tags: a.style_tags || "", monochrome: isMono(),
+        width: rect.w, height: rect.h, seed, mode: P.mode, strength: Number(P.strength),
+      };
+      let res, tries = 0;
+      while (true) {
+        try { body.ref_id = await ensureRef(); res = await http("/panel", body, 180000); break; }
+        catch (e) {
+          if (e.status === 409 && tries++ < 1) { server.refId = null; continue; }
+          throw e;
+        }
+      }
+      const key = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      await DB.put("img", key, res.image);
+      if (p.img) { DB.del("img", p.img); IMG.delete(p.img); }
+      p.img = key; p.seed = res.seed; saveSoon();
+      done++; update();
+      markPanelBusy(pi, ci, false); refreshPanelThumb(pi, ci); renderPage(pi);
+    }
+    if (genAbort) toast("中止しました"); else toast(todo.length > 1 ? "すべてのコマを描きました" : "描きました", "ok");
+  } catch (e) {
+    if (e.net) toast("接続が切れました。Colab をつなぎ直してから「続きを描く」を押してください", "ng", 7000);
+    else toast(e.message, "ng", 6000);
+    if (e.net) { server.ok = false; setDot(""); }
+  } finally {
+    generating = false; keepAwake(false);
+    $$(".panel-item.busy").forEach(x => x.classList.remove("busy"));
+    $("#btnGen").disabled = false; $("#btnStop").style.display = "none";
+    const left = sb.pages.reduce((n, pg) => n + pg.panels.filter(p => !p.img).length, 0);
+    $("#btnGen").textContent = left ? (left < sb.pages.reduce((n, pg) => n + pg.panels.length, 0) ? "続きを描く" : "全部のコマを描く") : "すべて描けました（描き直しは各コマから）";
+    setTimeout(() => { $("#genInfo").style.display = "none"; }, 2500);
+    renderStoryCounts(); renderManga();
+  }
+}
+function markPanelBusy(pi, ci, on) {
+  const el = document.querySelector(`.panel-item[data-key="${pi}-${ci}"]`);
+  if (!el) return; const t = el.querySelector("[data-thumb]");
+  t.classList.toggle("skeleton", on);
+}
+async function refreshPanelThumb(pi, ci) {
+  const el = document.querySelector(`.panel-item[data-key="${pi}-${ci}"]`); if (!el) return;
+  const p = P.storyboard.pages[pi].panels[ci]; const im = await loadImgKey(p.img);
+  const t = el.querySelector("[data-thumb]");
+  if (im) { t.classList.remove("empty", "skeleton"); t.style.backgroundImage = `url(${im.src})`; t.animate([{ opacity: 0, transform: "scale(.9)" }, { opacity: 1, transform: "none" }], { duration: 280, easing: "ease-out" }); }
+  const b = el.querySelector("[data-redraw]"); if (b) b.textContent = "描き直す";
+}
+function renderStoryCounts() {
+  if (!P.storyboard) return;
+  $$("#pageList > details").forEach((det, pi) => {
+    const pg = P.storyboard.pages[pi]; if (!pg) return;
+    const t = det.querySelector("[data-done]"); if (t) t.textContent = `${pg.panels.filter(p => p.img).length}/${pg.panels.length} 描画済み`;
+  });
+}
+
+/* =====================================================================
+   ページ組版（コマ割り・吹き出し・縦書き）
+   ===================================================================== */
+const PAGE_W = 1200, PAGE_H = 1700;        // 通常ページ（B5比）
+const YON_W = 900;                           // 4コマ1本の幅
+function pageSize(pi) {
+  const sb = P.storyboard;
+  if (sb.format === "yonkoma") { const pw = YON_W - 80; const ph = Math.round(pw / 1.45); return { w: YON_W, h: 110 + 4 * ph + 3 * 18 + 50 }; }
+  return { w: PAGE_W, h: PAGE_H };
+}
+function layoutPage(pi) {
+  const sb = P.storyboard; const pg = sb.pages[pi]; const n = pg.panels.length;
+  const { w, h } = pageSize(pi); const rects = [];
+  if (sb.format === "yonkoma") {
+    const m = 40, top = 110, gap = 18; const pw = w - 2 * m; const ph = Math.round(pw / 1.45);
+    for (let i = 0; i < n; i++) rects.push({ x: m, y: top + i * (ph + gap), w: pw, h: ph });
+    return rects;
+  }
+  const mx = 70, top = 80, bottom = 90, gx = 16, gy = 20;
+  // コマを段にまとめる（大＝1段まるごと、それ以外は2つ、小が続けば3つ）
+  const rows = []; let i = 0;
+  while (i < n) {
+    const p = pg.panels[i];
+    if (p.size === "large" || i === n - 1) { rows.push({ idx: [i], wt: p.size === "large" ? 1.55 : 1 }); i++; continue; }
+    const q = pg.panels[i + 1], r = pg.panels[i + 2];
+    if (p.size === "small" && q && q.size === "small" && r && r.size === "small" && n - i !== 4) { rows.push({ idx: [i, i + 1, i + 2], wt: 0.85 }); i += 3; continue; }
+    if (q && q.size === "large") { rows.push({ idx: [i], wt: 1 }); i++; continue; }
+    rows.push({ idx: [i, i + 1], wt: (p.size === "small" && q.size === "small") ? 0.85 : 1 }); i += 2;
+  }
+  const totalH = h - top - bottom - gy * (rows.length - 1);
+  const sumW = rows.reduce((s, r) => s + r.wt, 0);
+  let y = top;
+  rows.forEach((row, ri) => {
+    const rh = Math.round(totalH * row.wt / sumW);
+    const cw = w - 2 * mx - gx * (row.idx.length - 1);
+    // 幅の比率：大きいコマを広く
+    const ws = row.idx.map(k => ({ large: 1.4, medium: 1.15, small: 0.85 }[pg.panels[k].size] || 1));
+    // 段ごとに少し変化をつける
+    if (row.idx.length === 2 && ws[0] === ws[1]) { ws[0] *= ri % 2 ? 0.9 : 1.12; }
+    const wsum = ws.reduce((a, b) => a + b, 0);
+    let x = w - mx; // 右から左へ読む
+    row.idx.forEach((k, j) => {
+      const pw = j === row.idx.length - 1 ? (x - mx) : Math.round(cw * ws[j] / wsum);
+      rects[k] = { x: x - pw, y, w: pw, h: rh };
+      x -= pw + gx;
+    });
+    y += rh + gy;
+  });
+  return rects;
+}
+function panelRect(pi, ci) { return layoutPage(pi)[ci]; }
+
+/* ---- 縦書き ---- */
+const ROTATE = new Set("ー－―‐…‥～〜「」『』（）()【】〔〕［］[]〈〉《》<>＜＞=＝~-→←".split(""));
+const SMALLPUNC = new Set("、。，．,.".split(""));
+const SMALLKANA = new Set("ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ".split(""));
+const NO_HEAD = new Set("、。，．,.」』）】ーぁぃぅぇぉっゃゅょァィゥェォッャュョ！？!?…".split(""));
+function toFull(s) { return s.replace(/[!-~]/g, c => String.fromCharCode(c.charCodeAt(0) + 0xFEE0)).replace(/ /g, "　"); }
+function wrapVertical(text, maxChars) {
+  const cols = [];
+  for (const para of toFull(text).split(/\n|／/)) {
+    let chars = [...para]; let col = [];
+    while (chars.length) {
+      col.push(chars.shift());
+      if (col.length >= maxChars && chars.length) {
+        // 行頭禁則：次が禁則文字なら今の列に入れる
+        while (chars.length && NO_HEAD.has(chars[0]) && col.length < maxChars + 2) col.push(chars.shift());
+        cols.push(col); col = [];
+      }
+    }
+    if (col.length) cols.push(col);
+  }
+  return cols.length ? cols : [[]];
+}
+function measureBubble(d, fs) {
+  const maxC = d.kind === "narration" ? 12 : 8;
+  const cols = wrapVertical(d.text || "", maxC);
+  const lh = fs * 1.12; // 列の間隔
+  const tw = cols.length * lh;
+  const th = Math.max(...cols.map(c => c.length), 1) * fs * 1.04;
+  return { cols, tw, th, lh };
+}
+function drawVertical(ctx, m, cx, cy, fs, color = "#111") {
+  ctx.save(); ctx.fillStyle = color; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  const x0 = cx + m.tw / 2 - m.lh / 2; const y0 = cy - m.th / 2;
+  m.cols.forEach((col, ci) => {
+    const x = x0 - ci * m.lh;
+    col.forEach((ch, k) => {
+      const y = y0 + (k + 0.5) * fs * 1.04;
+      if (ROTATE.has(ch)) { ctx.save(); ctx.translate(x, y); ctx.rotate(Math.PI / 2); ctx.fillText(ch, 0, 0); ctx.restore(); }
+      else if (SMALLPUNC.has(ch)) ctx.fillText(ch, x + fs * 0.32, y - fs * 0.3);
+      else if (SMALLKANA.has(ch)) ctx.fillText(ch, x + fs * 0.1, y - fs * 0.08);
+      else ctx.fillText(ch, x, y);
+    });
+  });
+  ctx.restore();
+}
+const FONT = '"Noto Sans JP","Noto Sans CJK JP","Hiragino Sans","Yu Gothic",sans-serif';
+function bubbleShape(ctx, kind, x, y, w, h, tail) {
+  const cx = x + w / 2, cy = y + h / 2;
+  ctx.save(); ctx.lineWidth = 3.2; ctx.strokeStyle = "#111"; ctx.fillStyle = "#fff";
+  if (kind === "narration") {
+    ctx.fillRect(x, y, w, h); ctx.strokeRect(x, y, w, h);
+  } else if (kind === "shout") {
+    const spikes = 18; ctx.beginPath();
+    for (let i = 0; i <= spikes * 2; i++) {
+      const a = (i / (spikes * 2)) * Math.PI * 2; const rr = i % 2 ? 0.94 : 1.16;
+      const px = cx + Math.cos(a) * (w / 2) * rr, py = cy + Math.sin(a) * (h / 2) * rr;
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    }
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+  } else {
+    if (kind === "speech" && tail) {
+      ctx.beginPath(); ctx.moveTo(cx - w * 0.12, cy + h * 0.3); ctx.lineTo(tail.x, tail.y); ctx.lineTo(cx + w * 0.08, cy + h * 0.32); ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+    ctx.beginPath(); ctx.ellipse(cx, cy, w / 2, h / 2, 0, 0, Math.PI * 2); ctx.fill();
+    if (kind === "thought") { ctx.setLineDash([2, 0]); }
+    ctx.stroke();
+    if (kind === "speech" && tail) { // しっぽの付け根の線を消す
+      ctx.beginPath(); ctx.moveTo(cx - w * 0.1, cy + h * 0.3); ctx.lineTo(cx + w * 0.06, cy + h * 0.31); ctx.lineWidth = 5; ctx.strokeStyle = "#fff"; ctx.stroke();
+    }
+    if (kind === "thought" && tail) {
+      [[0.35, 10], [0.65, 6]].forEach(([t, r]) => { const px = cx + (tail.x - cx) * t, py = (cy + h / 2) + (tail.y - cy - h / 2) * t; ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fillStyle = "#fff"; ctx.fill(); ctx.lineWidth = 2.5; ctx.strokeStyle = "#111"; ctx.stroke(); });
+    }
+  }
+  ctx.restore();
+}
+function bubbleLayout(pi) {
+  // 各コマの吹き出しの位置を計算（ページ座標）
+  const sb = P.storyboard; const pg = sb.pages[pi]; const rects = layoutPage(pi);
+  const { w } = pageSize(pi); const fs = Math.round(w * (sb.format === "yonkoma" ? 0.03 : 0.026));
+  const out = [];
+  pg.panels.forEach((p, ci) => {
+    const r = rects[ci]; if (!r) return;
+    const placed = [];
+    (p.dialogue || []).forEach((d, di) => {
+      if (!d.text) return;
+      const m = measureBubble(d, fs);
+      // 楕円の中に文字が収まるよう、文字の箱より少し大きくする
+      const nar = d.kind === "narration";
+      const bw = nar ? m.tw + 28 : m.tw * 1.42 + fs * 0.7;
+      const bh = nar ? m.th + 28 : m.th * 1.2 + fs * 0.9;
+      const padX = (bw - m.tw) / 2, padY = (bh - m.th) / 2;
+      // 既定の位置：右上→左上→右中→左下…（右から左へ読む）
+      const slots = [[1, 0], [0, 0], [1, 0.5], [0, 1], [0.5, 0], [1, 1]];
+      const [sx, sy] = slots[di % slots.length];
+      let x = r.x + 12 + (r.w - bw - 24) * sx; let y = r.y + 12 + (r.h - bh - 24) * sy;
+      if (d.kind === "narration") { x = r.x + r.w - bw - 6; y = r.y + 6; if (di % 2) { x = r.x + 6; } }
+      const off = (p.bubbles || [])[di];
+      if (off) { x += off.dx * w; y += off.dy * w; }
+      x = Math.max(r.x - bw * 0.3, Math.min(x, r.x + r.w - bw * 0.7));
+      y = Math.max(r.y - bh * 0.3, Math.min(y, r.y + r.h - bh * 0.7));
+      const tail = { x: x + bw / 2 + (sx < 0.5 ? fs : -fs), y: Math.min(y + bh + fs * 1.4, r.y + r.h - 6) };
+      placed.push({ ci, di, x, y, w: bw, h: bh, m, fs, kind: d.kind, tail, padX, padY });
+    });
+    out.push(...placed);
+  });
+  return out;
+}
+async function drawPage(ctx, pi, opts = {}) {
+  const sb = P.storyboard; const pg = sb.pages[pi]; const { w, h } = pageSize(pi);
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h);
+  const rects = layoutPage(pi);
+  if (sb.format === "yonkoma") {
+    ctx.fillStyle = "#111"; ctx.font = `bold 38px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(sb.pages.length > 1 ? `${sb.title || ""}（${pi + 1}）` : (sb.title || ""), w / 2, 58);
+  } else if (pi === 0 && sb.title) {
+    ctx.fillStyle = "#111"; ctx.font = `bold 34px ${FONT}`; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    ctx.fillText(sb.title, w - 70, 44);
+  }
+  for (let ci = 0; ci < pg.panels.length; ci++) {
+    const p = pg.panels[ci]; const r = rects[ci]; if (!r) continue;
+    ctx.save(); ctx.beginPath(); ctx.rect(r.x, r.y, r.w, r.h); ctx.clip();
+    const im = await loadImgKey(p.img);
+    if (im) {
+      const s = Math.max(r.w / im.width, r.h / im.height); const dw = im.width * s, dh = im.height * s;
+      ctx.drawImage(im, r.x + (r.w - dw) / 2, r.y + (r.h - dh) / 2, dw, dh);
+    } else {
+      ctx.fillStyle = "#e9e9ee"; ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.fillStyle = "#9a9aa8"; ctx.font = `22px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      const t = (p.shot_ja || "（未描画）").slice(0, 40);
+      wrapText(ctx, t, r.x + r.w / 2, r.y + r.h / 2, r.w - 40, 30);
+    }
+    if (p.sfx) drawSfx(ctx, p.sfx, r);
+    ctx.restore();
+    ctx.lineWidth = 5; ctx.strokeStyle = "#111"; ctx.strokeRect(r.x, r.y, r.w, r.h);
+  }
+  const bubbles = bubbleLayout(pi);
+  for (const b of bubbles) {
+    bubbleShape(ctx, b.kind, b.x, b.y, b.w, b.h, b.kind === "narration" || b.kind === "shout" ? null : b.tail);
+    ctx.font = `${b.kind === "shout" ? "900" : "bold"} ${b.fs}px ${FONT}`;
+    drawVertical(ctx, b.m, b.x + b.w / 2, b.y + b.h / 2, b.fs);
+    if (opts.highlight && opts.highlight.ci === b.ci && opts.highlight.di === b.di) {
+      ctx.save(); ctx.strokeStyle = "#ff7a59"; ctx.lineWidth = 4; ctx.setLineDash([10, 8]); ctx.strokeRect(b.x - 6, b.y - 6, b.w + 12, b.h + 12); ctx.restore();
+    }
+  }
+  if (sb.format !== "yonkoma") { ctx.fillStyle = "#666"; ctx.font = `22px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(String(pi + 1), w / 2, h - 42); }
+  return bubbles;
+}
+function wrapText(ctx, text, cx, cy, maxW, lh) {
+  const lines = []; let line = "";
+  for (const ch of text) { if (ctx.measureText(line + ch).width > maxW) { lines.push(line); line = ch; } else line += ch; }
+  lines.push(line);
+  lines.forEach((l, i) => ctx.fillText(l, cx, cy + (i - (lines.length - 1) / 2) * lh));
+}
+function drawSfx(ctx, text, r) {
+  const fs = Math.min(r.w, r.h) * 0.2;
+  ctx.save(); ctx.translate(r.x + r.w * 0.28, r.y + r.h * 0.78); ctx.rotate(-0.18);
+  ctx.font = `900 ${fs}px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.lineJoin = "round"; ctx.lineWidth = fs * 0.22; ctx.strokeStyle = "#fff"; ctx.strokeText(text, 0, 0);
+  ctx.fillStyle = "#111"; ctx.fillText(text, 0, 0); ctx.restore();
+}
+
+/* ---------------- 漫画画面 ---------------- */
+const pageCanvases = [];
+let mangaTimer = null;
+function scheduleMangaRender() { clearTimeout(mangaTimer); mangaTimer = setTimeout(() => { if (P.storyboard) P.storyboard.pages.forEach((_, i) => renderPage(i)); }, 500); }
+function renderManga() {
+  const sb = P.storyboard; const has = !!sb;
+  $("#mangaEmpty").style.display = has ? "none" : "block"; $("#mangaBody").style.display = has ? "block" : "none";
+  const box = $("#pagesView"); box.innerHTML = ""; pageCanvases.length = 0;
+  if (!sb) return;
+  sb.pages.forEach((_, pi) => {
+    const wrap = document.createElement("div"); wrap.className = "page-wrap";
+    const c = document.createElement("canvas"); const { w, h } = pageSize(pi); c.width = w; c.height = h;
+    wrap.appendChild(c); box.appendChild(wrap);
+    const bar = document.createElement("div"); bar.className = "page-bar";
+    bar.innerHTML = `<span class="mini grow">${pi + 1}${sb.format === "yonkoma" ? "本目" : "ページ"}</span><button class="btn small">このページを保存</button>`;
+    bar.querySelector("button").onclick = () => savePage(pi);
+    box.appendChild(bar);
+    pageCanvases[pi] = { canvas: c, bubbles: [] };
+    attachDrag(c, pi);
+    renderPage(pi);
+  });
+}
+async function renderPage(pi, opts) {
+  const pc = pageCanvases[pi]; if (!pc || !P.storyboard || !P.storyboard.pages[pi]) return;
+  const { w, h } = pageSize(pi); if (pc.canvas.width !== w || pc.canvas.height !== h) { pc.canvas.width = w; pc.canvas.height = h; }
+  pc.bubbles = await drawPage(pc.canvas.getContext("2d"), pi, opts);
+}
+function attachDrag(canvas, pi) {
+  let drag = null, startX = 0, startY = 0, moved = false;
+  const pos = e => { const r = canvas.getBoundingClientRect(); const s = canvas.width / r.width; return { x: (e.clientX - r.left) * s, y: (e.clientY - r.top) * s }; };
+  canvas.addEventListener("pointerdown", e => {
+    const p = pos(e); startX = p.x; startY = p.y; moved = false;
+    const b = [...(pageCanvases[pi].bubbles || [])].reverse().find(b => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h);
+    if (b) {
+      e.preventDefault(); canvas.setPointerCapture(e.pointerId); canvas.style.touchAction = "none";
+      const panel = P.storyboard.pages[pi].panels[b.ci]; panel.bubbles = panel.bubbles || [];
+      const off = panel.bubbles[b.di] || { dx: 0, dy: 0 };
+      drag = { b, off: { ...off }, panel };
+    }
+  });
+  canvas.addEventListener("pointermove", e => {
+    if (!drag) return; const p = pos(e); const W = canvas.width;
+    if (Math.abs(p.x - startX) + Math.abs(p.y - startY) > 6) moved = true;
+    drag.panel.bubbles[drag.b.di] = { dx: drag.off.dx + (p.x - startX) / W, dy: drag.off.dy + (p.y - startY) / W };
+    if (!drag.raf) drag.raf = requestAnimationFrame(() => { drag && (drag.raf = 0); renderPage(pi, { highlight: drag ? drag.b : null }); });
+  });
+  const end = e => {
+    canvas.style.touchAction = "";
+    if (drag) { saveSoon(); renderPage(pi); drag = null; return; }
+    const p = pos(e);
+    if (Math.abs(p.x - startX) + Math.abs(p.y - startY) > 10) return;
+    const rects = layoutPage(pi); const ci = rects.findIndex(r => r && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h);
+    if (ci >= 0) panelSheet(pi, ci);
+  };
+  canvas.addEventListener("pointerup", end);
+  canvas.addEventListener("pointercancel", () => { drag = null; canvas.style.touchAction = ""; });
+}
+function panelSheet(pi, ci) {
+  const p = P.storyboard.pages[pi].panels[ci];
+  openSheet(`<b>${pi + 1}${P.storyboard.format === "yonkoma" ? "本目" : "ページ"}・コマ ${ci + 1}</b>
+    <p class="hint">${esc(p.shot_ja || "")}</p>
+    <div style="display:grid;gap:8px;margin-top:12px">
+      <button class="btn primary block" data-a="redraw">${p.img ? "描き直す（別の絵にする）" : "このコマを描く"}</button>
+      <button class="btn block" data-a="edit">セリフ・構図を直す</button>
+      <button class="btn block" data-a="reset">吹き出しの位置を戻す</button>
+      <button class="btn block ghost" data-a="close">閉じる</button>
+    </div>`);
+  $("#sheetBody").onclick = e => {
+    const a = e.target.closest("[data-a]"); if (!a) return; closeSheet();
+    if (a.dataset.a === "redraw") drawPanels([[pi, ci]], true);
+    if (a.dataset.a === "edit") { showView("story"); setTimeout(() => { const el = document.querySelector(`.panel-item[data-key="${pi}-${ci}"]`); if (el) { el.closest("details").open = true; el.scrollIntoView({ behavior: "smooth", block: "center" }); el.animate([{ boxShadow: "0 0 0 3px #ff7a59" }, { boxShadow: "0 0 0 0 transparent" }], { duration: 1400 }); } }, 320); }
+    if (a.dataset.a === "reset") { p.bubbles = []; saveSoon(); renderPage(pi); toast("元の位置に戻しました"); }
+  };
+}
+
+/* ---------------- 保存（端末のダウンロード） ---------------- */
+async function pageDataUrl(pi) {
+  const { w, h } = pageSize(pi); const c = document.createElement("canvas"); c.width = w; c.height = h;
+  await drawPage(c.getContext("2d"), pi); return c.toDataURL("image/png");
+}
+function safeName(s) { return (s || "manga").replace(/[\\/:*?"<>|\s]+/g, "_").slice(0, 40); }
+async function saveDataUrl(url, name) {
+  if (Bridge && Bridge.saveImage) {
+    const r = Bridge.saveImage(url.split(",")[1], name);
+    if (r && r !== "ok") throw new Error(r);
+    return;
+  }
+  const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+}
+async function savePage(pi) {
+  try {
+    const name = `${safeName(P.storyboard.title)}_${String(pi + 1).padStart(2, "0")}.png`;
+    await saveDataUrl(await pageDataUrl(pi), name);
+    toast(Bridge ? `ダウンロード/MangaMaker に保存しました` : "保存しました", "ok");
+  } catch (e) { toast("保存できませんでした：" + e.message, "ng"); }
+}
+async function saveAll() {
+  const sb = P.storyboard; if (!sb) return;
+  const missing = sb.pages.reduce((n, pg) => n + pg.panels.filter(p => !p.img).length, 0);
+  if (missing && !(await confirmModal(`まだ描いていないコマが ${missing} 個あります。このまま保存しますか？`, "保存する"))) return;
+  const btn = $("#btnSaveAll"); btn.disabled = true;
+  try {
+    for (let i = 0; i < sb.pages.length; i++) {
+      btn.textContent = `保存中… ${i + 1}/${sb.pages.length}`;
+      await saveDataUrl(await pageDataUrl(i), `${safeName(sb.title)}_${String(i + 1).padStart(2, "0")}.png`);
+      await sleep(150);
+    }
+    toast(`${sb.pages.length}ページを${Bridge ? "ダウンロード/MangaMaker に" : ""}保存しました`, "ok");
+  } catch (e) { toast("保存できませんでした：" + e.message, "ng"); }
+  finally { btn.disabled = false; btn.textContent = "全ページを保存"; }
+}
+function keepAwake(on) { try { Bridge && Bridge.keepScreenOn && Bridge.keepScreenOn(!!on); } catch (_) {} }
+
+/* =====================================================================
+   デモモード（サーバーなし）
+   ===================================================================== */
+const Demo = {
+  jobs: {},
+  async call(path, body) {
+    await sleep(150);
+    if (path === "/health") return { ok: true, loading: false, message: "準備完了", gpu: "デモ（GPUなし）", mock: true, profile: null };
+    if (path === "/refs") return { ref_id: "demo" };
+    if (path === "/analyze") return this.job(async j => { j.message = "参考画像を観察しています"; await sleep(1200);
+      return { ref_id: "demo", monochrome: true, style_ja: "（デモ）太めの線と網点トーンの白黒漫画の画風。", style_tags: "thick lineart, screentone",
+        characters: [{ name: "ミナ", gender_tag: "1girl", look_ja: "黒髪ボブ・セーラー服", look_tags: "black hair, bob cut, serafuku" }] }; });
+    if (path === "/plan") return this.job(async j => this.plan(body, j));
+    if (path.startsWith("/job/")) { const j = this.jobs[path.slice(5)]; return { ...j }; }
+    if (path === "/panel") { await sleep(500); return { image: this.panel(body), seed: body.seed, width: body.width, height: body.height }; }
+    throw new Error("デモでは使えません");
+  },
+  job(fn) {
+    const id = Math.random().toString(36).slice(2); const j = { id, status: "running", progress: 0, message: "" };
+    this.jobs[id] = j; fn(j).then(r => { j.result = r; j.status = "done"; j.progress = 1; }).catch(e => { j.status = "error"; j.error = e.message; });
+    return { job_id: id, ref_id: "demo" };
+  },
+  async plan(body, j) {
+    const ss = body.synopsis.split(/[。！？!?\n]/).map(s => s.trim()).filter(Boolean);
+    const names = (body.characters || []).map(c => c.name); if (!names.length) names.push("ミナ");
+    const yon = body.format === "yonkoma"; const pages = []; let k = 0;
+    const kinds = ["speech", "thought", "speech", "shout", "narration"];
+    for (let i = 0; i < body.count; i++) {
+      j.progress = i / body.count; j.message = `${i + 1}/${body.count}${yon ? "本" : "ページ"}目のネームを作っています`; await sleep(250);
+      const n = yon ? 4 : [4, 5, 3, 6, 5][i % 5]; const panels = [];
+      for (let c = 0; c < n; c++) {
+        const s = ss[k++ % Math.max(ss.length, 1)] || "物語が進む";
+        panels.push({ size: !yon && c === 0 && i % 2 === 0 ? "large" : (n === 6 && c > 2 ? "small" : "medium"), shot_ja: `${s}（デモの構図）`, characters: [names[c % names.length]], prompt: "1girl, upper body",
+          dialogue: [{ speaker: names[c % names.length], kind: kinds[(c + i) % kinds.length], text: s.slice(0, 22) }].concat(c === 1 ? [{ speaker: names[0], kind: "speech", text: "えっ、ほんとに！？" }] : []),
+          sfx: c === n - 1 ? "ドン" : "" });
+      }
+      pages.push({ summary: ss[i % Math.max(ss.length, 1)] || "", panels });
+    }
+    return { title: "デモ漫画", format: body.format, pages };
+  },
+  panel(b) {
+    const c = document.createElement("canvas"); const s = 640 / Math.max(b.width, b.height);
+    c.width = Math.round(b.width * s); c.height = Math.round(b.height * s); const x = c.getContext("2d");
+    let seed = b.seed || 1; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const g = x.createLinearGradient(0, 0, 0, c.height); g.addColorStop(0, "#fafafa"); g.addColorStop(1, "#cfcfd6"); x.fillStyle = g; x.fillRect(0, 0, c.width, c.height);
+    for (let i = 0; i < 9; i++) { x.beginPath(); x.arc(rnd() * c.width, rnd() * c.height, 20 + rnd() * 120, 0, 7); const v = 80 + rnd() * 140 | 0; x.fillStyle = `rgb(${v},${v},${v})`; x.fill(); x.lineWidth = 4; x.strokeStyle = "#222"; x.stroke(); }
+    for (let yy = 0; yy < c.height; yy += 8) for (let xx = (yy / 8 % 2) * 4; xx < c.width; xx += 8) { if (rnd() < 0.25) { x.fillStyle = "rgba(0,0,0,.25)"; x.fillRect(xx, yy, 2, 2); } }
+    return c.toDataURL("image/jpeg", 0.85);
+  },
+};
+
+/* =====================================================================
+   画面切り替え・初期化
+   ===================================================================== */
+function showView(v) {
+  $$("section.view").forEach(s => s.classList.toggle("active", s.id === "v-" + v));
+  $$("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.v === v));
+  window.scrollTo({ top: 0 });
+  if (v === "manga") renderManga();
+}
+function bind() {
+  $$("#tabs button").forEach(b => b.onclick = () => showView(b.dataset.v));
+  $("#btnConnect").onclick = () => { S.demo = false; $("#btnDemo").classList.remove("on"); saveSettings(); connect(); };
+  $("#btnPaste").onclick = pasteUrl;
+  $("#btnDemo").onclick = () => { S.demo = !S.demo; $("#btnDemo").classList.toggle("on", S.demo); saveSettings(); server.refId = null; if (S.demo) connect(); else { server.ok = false; setDot(""); $("#connStatus").style.display = "none"; } };
+  $("#fileRef").onchange = e => { addRefFiles(e.target.files); e.target.value = ""; };
+  $("#refNotes").oninput = e => { P.notes = e.target.value; P.analysis = null; saveSoon(); };
+  $$("#fmtChips .chip").forEach(c => c.onclick = () => {
+    P.fmtChip = chipKey(c);
+    if (c.dataset.fmt !== "custom") { P.format = c.dataset.fmt; P.count = Number(c.dataset.count); }
+    saveSoon(); renderMake();
+  });
+  $$("#customRow .chip").forEach(c => c.onclick = () => { P.format = c.dataset.sub; if (P.format === "pages" && P.count < 2) P.count = 4; saveSoon(); renderMake(); });
+  $("#countInput").oninput = e => { const v = Math.max(1, Math.min(40, parseInt(e.target.value) || 1)); P.count = v; P.fmtChip = "custom"; saveSoon(); renderMake(); };
+  $$("#modeChips .chip").forEach(c => c.onclick = () => { P.mode = c.dataset.mode; saveSoon(); renderMake(); });
+  $$("#colorChips .chip").forEach(c => c.onclick = () => { P.color = c.dataset.color; saveSoon(); renderMake(); });
+  $("#strength").oninput = e => { P.strength = Number(e.target.value); $("#strengthVal").textContent = P.strength.toFixed(2); saveSoon(); };
+  $("#synopsis").oninput = e => { P.synopsis = e.target.value; saveSoon(); };
+  $("#btnPlan").onclick = makePlan;
+  $("#sbTitle").oninput = e => { P.storyboard.title = e.target.value; $("#hdrTitle").textContent = e.target.value || "漫画メーカー"; saveSoon(); scheduleMangaRender(); };
+  $("#styleTags").oninput = e => { P.analysis.style_tags = e.target.value; saveSoon(); };
+  $("#btnAddChar").onclick = () => { P.analysis.characters = P.analysis.characters || []; P.analysis.characters.push({ name: "", gender_tag: "1girl", look_ja: "", look_tags: "" }); saveSoon(); renderChars(); };
+  $("#btnGen").onclick = () => drawPanels(null);
+  $("#btnStop").onclick = () => { genAbort = true; $("#btnStop").disabled = true; setTimeout(() => $("#btnStop").disabled = false, 1500); toast("今のコマを描き終えたら止めます"); };
+  $("#btnSaveAll").onclick = saveAll;
+  $("#btnNew").onclick = async () => {
+    if (!(await confirmModal("今の漫画を消して新しく作りますか？<br><span class='mini'>保存していないページは消えます。</span>", "新しく作る"))) return;
+    const keep = { refs: P.refs, analysis: P.analysis, refsSig: P.refsSig, mode: P.mode, strength: P.strength, color: P.color };
+    P = Object.assign(DEFAULT_PROJECT(), keep);
+    await DB.clear("img"); IMG.clear(); saveSoon(); renderAll(); showView("make"); toast("新しく作れます（参考画像はそのままです）");
+  };
+}
+function renderAll() { renderRefs(); renderMake(); renderStory(); renderManga(); }
+async function init() {
+  await DB.open();
+  const saved = await DB.get("kv", "project"); if (saved) P = Object.assign(DEFAULT_PROJECT(), saved);
+  const st = await DB.get("kv", "settings"); if (st) S = Object.assign(S, st);
+  $("#srvUrl").value = S.url || ""; $("#btnDemo").classList.toggle("on", S.demo);
+  bind(); renderAll();
+  if (P.storyboard) { const left = P.storyboard.pages.reduce((n, pg) => n + pg.panels.filter(p => !p.img).length, 0); const all = P.storyboard.pages.reduce((n, pg) => n + pg.panels.length, 0); if (left && left < all) $("#btnGen").textContent = "続きを描く"; }
+  if (S.demo || S.url) { connect(true); showView(P.storyboard ? "story" : "make"); }
+  else showView("conn");
+}
+window.addEventListener("load", init);
+</script>
+</body>
+</html>

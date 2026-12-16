@@ -2,6 +2,9 @@ name: build-apk
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "manga-maker/**"
+      - ".github/workflows/manga-maker-apk.yml"
   workflow_dispatch:
 
 permissions:
