@@ -28,7 +28,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
@@ -53,6 +53,7 @@ BASE_NEG = (
     "multiple views, panels, comic panel border"
 )
 QUALITY = "masterpiece, high score, great score, absurdres"
+STYLE_WEIGHT = 1.2  # 画風タグの重み
 MONO_TAGS = "monochrome, greyscale, manga, screentone, lineart, ink"
 
 # 処理時間の目安（実測で置き換わる）。large = L4 など、small = T4 など
@@ -648,7 +649,7 @@ class Models:
             chosen = list(range(n))
             pos, _ = self._encode([ref_image(rid, i) for i in chosen])
         else:
-            chosen = pick_diverse(feats_t, 6)
+            chosen = pick_typical(feats_t, 6)
             pos, _ = self._encode([ref_image(rid, i) for i in chosen])
             mean = (hs_sum / n).to(pos.dtype)[None]
             pos = torch.cat([pos, mean])
@@ -663,13 +664,16 @@ class Models:
         return [REFS[rid]["embeds"].to("cuda", torch.float16)]
 
     def set_ip_scale(self, mode: str, strength: float):
+        """アプリの「効き具合」(0.3〜1.5) を IP-Adapter の強さに変える。
+        Animagine は自分の絵柄が強いので、画風の層には 1.0 を超える強さをかける。"""
         s = float(max(0.0, min(1.5, strength)))
-        if mode == "style":  # InstantStyle：画風のみ（構図・キャラの形は写さない）
-            scale = {"up": {"block_0": [0.0, s, 0.0]}}
-        elif mode == "style_layout":
-            scale = {"down": {"block_2": [0.0, s]}, "up": {"block_0": [0.0, s, 0.0]}}
-        else:  # "full"：画風＋キャラの見た目も強く写す
-            scale = s * 0.75
+        if mode == "style":  # InstantStyle：画風の層だけ（構図・キャラの形は写さない）
+            scale = {"up": {"block_0": [0.0, min(2.0, s * 1.5), 0.0]}}
+        elif mode == "style_layout":  # 画風＋描き込み（線の密度・トーンの貼り方も寄せる）
+            scale = {"down": {"block_2": [0.0, min(1.5, s * 0.9)]},
+                     "up": {"block_0": [0.0, min(2.0, s * 1.5), 0.0]}}
+        else:  # "full"：画風＋キャラの見た目も写す
+            scale = min(1.3, s * 1.0)
         self.pipe.set_ip_adapter_scale(scale)
 
     def generate(self, prompt: str, negative: str, width: int, height: int, seed: int,
@@ -706,6 +710,17 @@ class Models:
                     self.compel = None
                     kwargs["generator"] = torch.Generator("cpu").manual_seed(seed)
             return self.pipe(prompt=prompt, negative_prompt=negative, **kwargs).images[0]
+
+
+def pick_typical(feats, k: int) -> List[int]:
+    """全体の平均にいちばん近い（その作品らしい）画像を k 枚選ぶ。表紙・白紙・文字だけのページは外れる。"""
+    import torch
+    n = feats.shape[0]
+    if n <= k:
+        return list(range(n))
+    center = torch.nn.functional.normalize(feats.mean(0), dim=-1)
+    sim = feats @ center
+    return [int(i) for i in torch.argsort(sim, descending=True)[:k]]
 
 
 def pick_diverse(feats, k: int) -> List[int]:
@@ -1058,7 +1073,7 @@ class PanelReq(BaseModel):
     height: int = 1024
     seed: int = -1
     steps: int = 0  # 0 = GPUに合わせて自動（L4: 28、T4: 24）
-    cfg: float = 5.0
+    cfg: float = 4.5  # 低めにすると参考画像の効きが相対的に強くなる
     mode: str = "style"  # style / style_layout / full
     strength: float = 0.8
     extra_negative: str = ""
@@ -1518,10 +1533,14 @@ def build_prompt(req: PanelReq) -> str:
     parts.extend(appear)
     if req.monochrome:
         parts.append(MONO_TAGS)
-    if req.style_tags:
-        parts.append(req.style_tags)
     parts.append(QUALITY)
-    return ", ".join(p for p in parts if p)
+    body = ", ".join(p for p in parts if p)
+    st = (req.style_tags or "").strip().strip(",")
+    if st:
+        # 画風タグを先頭に置いて少し強める（compel が使えないときは括弧がそのまま入るので外す）
+        st = re.sub(r"[()]", "", st)
+        body = (f"({st}){STYLE_WEIGHT}, " if MODELS.compel is not None else f"{st}, ") + body
+    return body
 
 
 def panel_args(req: PanelReq):
