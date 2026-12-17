@@ -6,6 +6,7 @@
 - あらすじの自動作成（おまかせ／同じ話を別キャラで／続きを予想）
 - あらすじ → ネーム（コマ割り・構図・セリフ）生成（Qwen3-VL）
 - コマ画像の生成（SDXL アニメ系モデル + IP-Adapter Plus で画風を維持）
+- 画風の学習（漫画のページからコマを自動で切り出して LoRA を作る。Colab の中だけに置く）
 - すべての処理で進み具合と残り時間を返す
 
 環境変数 MANGA_MOCK=1 で GPU なしの動作確認用モードになる。
@@ -28,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
@@ -59,12 +60,12 @@ MONO_TAGS = "monochrome, greyscale, manga, screentone, lineart, ink"
 # 処理時間の目安（実測で置き換わる）。large = L4 など、small = T4 など
 SPEED = {
     "large": {"tok": 22.0, "img_read": 1.2, "sd_step": 0.42, "sd_over": 2.5, "enc": 0.06,
-              "swap": 12.0, "load_sd": 40.0, "load_ipa": 8.0, "load_llm": 50.0, "to_gpu": 12.0},
+              "swap": 12.0, "lora_step": 1.15, "load_sd": 40.0, "load_ipa": 8.0, "load_llm": 50.0, "to_gpu": 12.0},
     "small": {"tok": 8.0, "img_read": 3.5, "sd_step": 1.25, "sd_over": 8.0, "enc": 0.2,
-              "swap": 0.0, "load_sd": 45.0, "load_ipa": 8.0, "load_llm": 80.0, "to_gpu": 4.0},
+              "swap": 0.0, "lora_step": 2.6, "load_sd": 45.0, "load_ipa": 8.0, "load_llm": 80.0, "to_gpu": 4.0},
 }
 MOCK_SPEEDS = {"tok": 400.0, "img_read": 0.1, "sd_step": 0.03, "sd_over": 0.2, "enc": 0.01,
-               "swap": 0.5, "load_sd": 1.5, "load_ipa": 0.5, "load_llm": 1.5, "to_gpu": 0.5}
+               "swap": 0.5, "lora_step": 0.01, "load_sd": 1.5, "load_ipa": 0.5, "load_llm": 1.5, "to_gpu": 0.5}
 
 app = FastAPI(title="Manga Maker Server", version=VERSION)
 app.add_middleware(
@@ -328,8 +329,8 @@ def b64_to_bytes(data: str) -> bytes:
         data = data.split(",", 1)[1]
     raw = base64.b64decode(data)
     # 大きすぎる画像はここで縮めておく（メモリ節約）
-    if len(raw) > 900_000:
-        raw = to_jpeg_bytes(Image.open(io.BytesIO(raw)))
+    if len(raw) > 1_500_000:
+        raw = to_jpeg_bytes(Image.open(io.BytesIO(raw)), max_side=1600)
     return raw
 
 
@@ -429,6 +430,7 @@ class Models:
         self.compel = None
         self.on_gpu = None  # "llm" / "sd" / "both" / None
         self.profile = "large"
+        self.adapters = set()  # 学習済みの LoRA
 
     def load(self, tr: Tracker):
         global LLM_ID
@@ -498,15 +500,7 @@ class Models:
             self.on_gpu = "sd"
         else:
             # T4：言語モデルは4bitで常にGPU、画像モデルは部品ごとにGPUへ出し入れ
-            from transformers import BitsAndBytesConfig
-            qcfg = BitsAndBytesConfig(
-                load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=torch.float32, bnb_4bit_use_double_quant=True,
-                llm_int8_skip_modules=["visual", "lm_head"],
-            )
-            self.llm = AutoModelForImageTextToText.from_pretrained(
-                LLM_ID, torch_dtype=torch.float32, quantization_config=qcfg,
-                device_map={"": 0}, low_cpu_mem_usage=True)
+            self._load_small_llm()
             tr.stage("to_gpu", "GPUに載せています")
             pipe.enable_model_cpu_offload()
             self.on_gpu = "both"
@@ -542,6 +536,8 @@ class Models:
         return sp("swap")
 
     def use_llm(self):
+        if not MOCK and self.llm is None:
+            self.reload_llm()
         if MOCK or self.profile != "large" or self.on_gpu == "llm":
             return
         self.pipe.to("cpu")
@@ -678,9 +674,11 @@ class Models:
 
     def generate(self, prompt: str, negative: str, width: int, height: int, seed: int,
                  steps: int, cfg: float, ref_id: Optional[str], mode: str, strength: float,
-                 on_step: Optional[Callable[[int, int], None]] = None):
+                 on_step: Optional[Callable[[int, int], None]] = None,
+                 lora_id: Optional[str] = None, lora_scale: float = 1.0):
         import torch
         self.use_sd()
+        self.apply_lora(lora_id, lora_scale)
         kwargs = dict(width=width, height=height, num_inference_steps=steps,
                       guidance_scale=cfg,
                       generator=torch.Generator("cpu").manual_seed(seed))
@@ -710,6 +708,196 @@ class Models:
                     self.compel = None
                     kwargs["generator"] = torch.Generator("cpu").manual_seed(seed)
             return self.pipe(prompt=prompt, negative_prompt=negative, **kwargs).images[0]
+
+    # ---------------- 画風の学習（LoRA）
+    def _load_small_llm(self):
+        import torch
+        from transformers import AutoModelForImageTextToText, BitsAndBytesConfig
+        qcfg = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float32, bnb_4bit_use_double_quant=True,
+            llm_int8_skip_modules=["visual", "lm_head"],
+        )
+        self.llm = AutoModelForImageTextToText.from_pretrained(
+            LLM_ID, torch_dtype=torch.float32, quantization_config=qcfg,
+            device_map={"": 0}, low_cpu_mem_usage=True)
+        self.llm.eval()
+
+    def reload_llm(self):
+        """T4 で学習のために手放した言語モデルを読み直す。"""
+        if MOCK or self.llm is not None:
+            return
+        log("言語モデルを読み直しています")
+        self._load_small_llm()
+
+    def image_feats(self, images: List[Image.Image]):
+        """コマの似ている度合いを比べるための特徴（正規化済み）。"""
+        import torch
+        dev = self.pipe._execution_device
+        enc = self.pipe.image_encoder
+        pixel = self.pipe.feature_extractor(images, return_tensors="pt").pixel_values.to(dev, dtype=enc.dtype)
+        with torch.inference_mode():
+            e = enc(pixel).image_embeds.float()
+        return torch.nn.functional.normalize(e, dim=-1).cpu()
+
+    def apply_lora(self, lora_id: Optional[str], scale: float):
+        if not self.adapters:
+            return
+        if lora_id and lora_id in self.adapters:
+            self.pipe.enable_lora()
+            self.pipe.set_adapters([lora_id], [float(scale)])
+        else:
+            self.pipe.disable_lora()
+
+    def train_lora(self, lid: str, data: List[Dict[str, Any]], steps: int, tr: Tracker,
+                   check_cancel: Callable[[], None]):
+        """切り出したコマで UNet に LoRA を学習させる。終わったらすぐ使える状態にする。"""
+        import numpy as np
+        import torch
+        import torch.nn.functional as F
+        from diffusers import DDPMScheduler
+        from diffusers.models.attention_processor import AttnProcessor2_0
+        from peft import LoraConfig
+        pipe = self.pipe
+        small = self.profile != "large"
+        dev = torch.device("cuda")
+        if small:
+            # T4：4bitの言語モデルはCPUに移せないので一度手放し、部品の出し入れも止める
+            self.llm = None
+            pipe.remove_all_hooks()
+            pipe.to("cpu")
+            self._empty()
+            pipe.vae.to(dev)
+            pipe.text_encoder.to(dev)
+            pipe.text_encoder_2.to(dev)
+        else:
+            self.use_sd()
+        unet, vae = pipe.unet, pipe.vae
+        try:
+            vae.disable_tiling()
+        except Exception:
+            pass
+
+        # 1) 絵と説明を先に数値にしておく
+        cached = []
+        with torch.no_grad():
+            for i, d in enumerate(data):
+                bw, bh = d["bucket"]
+                im = fit_crop(d.pop("img").convert("RGB"), bw, bh)
+                x = torch.from_numpy(np.asarray(im, dtype=np.float32) / 127.5 - 1.0)
+                x = x.permute(2, 0, 1)[None].to(dev, vae.dtype)
+                lat = vae.encode(x).latent_dist.sample() * vae.config.scaling_factor
+                pe, _, pooled, _ = pipe.encode_prompt(d["caption"], device=dev, num_images_per_prompt=1,
+                                                      do_classifier_free_guidance=False)
+                w, h = d["size"]
+                tids = torch.tensor([[h, w, 0, 0, bh, bw]], dtype=torch.float16)
+                cached.append((lat.to("cpu", torch.float16), pe.to("cpu", torch.float16),
+                               pooled.to("cpu", torch.float16), tids))
+                if i % 4 == 0:
+                    tr.update((i + 1) / len(data))
+                    check_cancel()
+        try:
+            vae.enable_tiling()
+        except Exception:
+            pass
+        if small:
+            vae.to("cpu")
+            pipe.text_encoder.to("cpu")
+            pipe.text_encoder_2.to("cpu")
+            unet.to(dev)
+            self._empty()
+
+        # 2) IP-Adapter を一時的に外して LoRA を付ける
+        procs = unet.attn_processors
+        hid = unet.encoder_hid_proj
+        unet.encoder_hid_proj = None
+        unet.set_attn_processor(AttnProcessor2_0())
+        unet.requires_grad_(False)
+        unet.add_adapter(LoraConfig(r=16, lora_alpha=16, init_lora_weights="gaussian",
+                                    target_modules=["to_k", "to_q", "to_v", "to_out.0"]), adapter_name=lid)
+        params = []
+        for n, p in unet.named_parameters():
+            if "lora_" in n and f".{lid}." in n:
+                p.data = p.data.float()
+                p.requires_grad_(True)
+                params.append(p)
+        sched = DDPMScheduler.from_config(pipe.scheduler.config)
+        acp = sched.alphas_cumprod.to(dev)
+        vpred = sched.config.prediction_type == "v_prediction"
+        opt = torch.optim.AdamW(params, lr=1e-4, weight_decay=1e-2)
+        try:
+            scaler = torch.amp.GradScaler("cuda")
+        except Exception:
+            scaler = torch.cuda.amp.GradScaler()
+        unet.enable_gradient_checkpointing()
+        unet.train()
+        ok = False
+        tr.stage("train", f"画風を学習しています（0/{steps}）")
+        t0 = time.time()
+        try:
+            order: List[int] = []
+            for st in range(steps):
+                if not order:
+                    order = list(range(len(cached)))
+                    random.shuffle(order)
+                lat, pe, pooled, tids = cached[order.pop()]
+                lat, pe, pooled, tids = lat.to(dev), pe.to(dev), pooled.to(dev), tids.to(dev)
+                noise = torch.randn_like(lat) + 0.03 * torch.randn(1, lat.shape[1], 1, 1, device=dev, dtype=lat.dtype)
+                t = torch.randint(0, sched.config.num_train_timesteps, (1,), device=dev).long()
+                noisy = sched.add_noise(lat, noise, t)
+                target = sched.get_velocity(lat, noise, t) if vpred else noise
+                for g in opt.param_groups:
+                    g["lr"] = 1e-4 * min(1.0, (st + 1) / 50)
+                with torch.autocast("cuda", dtype=torch.float16):
+                    pred = unet(noisy, t, encoder_hidden_states=pe,
+                                added_cond_kwargs={"text_embeds": pooled, "time_ids": tids}).sample
+                snr = acp[t] / (1 - acp[t])
+                wgt = torch.clamp(snr, max=5.0) / (snr + 1 if vpred else snr)
+                loss = F.mse_loss(pred.float(), target.float()) * wgt.mean()
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(params, 1.0)
+                scaler.step(opt)
+                scaler.update()
+                opt.zero_grad(set_to_none=True)
+                if st % 5 == 4 or st == steps - 1:
+                    tr.update((st + 1) / steps, f"画風を学習しています（{st + 1}/{steps}）")
+                    check_cancel()
+                if st == 20:
+                    per = (time.time() - t0) / 21
+                    SPEED[self.profile]["lora_step"] = per
+                    tr.set_prior("train", per * steps)
+            ok = True
+        finally:
+            unet.eval()
+            unet.disable_gradient_checkpointing()
+            for p in params:
+                p.requires_grad_(False)
+                p.data = p.data.half()
+            unet.set_attn_processor(procs)
+            unet.encoder_hid_proj = hid
+            del opt, cached
+            if not ok:
+                try:
+                    unet.delete_adapters(lid)
+                except Exception:
+                    pass
+            if small:
+                pipe.enable_model_cpu_offload()
+            self._empty()
+        self.adapters.add(lid)
+        # 3) Colab の中だけに保存（アプリにも外部にも送らない）
+        try:
+            from peft.utils import get_peft_model_state_dict
+            from diffusers.utils import convert_state_dict_to_diffusers
+            from diffusers import StableDiffusionXLPipeline
+            sd = convert_state_dict_to_diffusers(get_peft_model_state_dict(unet, adapter_name=lid))
+            os.makedirs(LORA_DIR, exist_ok=True)
+            StableDiffusionXLPipeline.save_lora_weights(LORA_DIR, unet_lora_layers=sd,
+                                                        weight_name=f"{lid}.safetensors", safe_serialization=True)
+        except Exception as e:
+            log(f"LoRAファイルの保存を省略: {e}")
+        log(f"LoRA {lid}: {steps}ステップ・{time.time() - t0:.0f}秒で学習")
 
 
 def pick_typical(feats, k: int) -> List[int]:
@@ -1077,6 +1265,8 @@ class PanelReq(BaseModel):
     mode: str = "style"  # style / style_layout / full
     strength: float = 0.8
     extra_negative: str = ""
+    lora_id: Optional[str] = None  # 学習した画風
+    lora_scale: float = 0.9
 
 
 # ---------------------------------------------------------------- エンドポイント
@@ -1108,6 +1298,7 @@ def health():
                  "message": running[0]["message"]} if running else None),
         "est": {"panel": round(panel_seconds(), 1), "tok": round(sp("tok"), 1)} if STATE["profile"] or MOCK else None,
         "uptime": round(time.time() - STATE["started_at"]),
+        "loras": list(LORAS.keys()),
     }
 
 
@@ -1116,6 +1307,11 @@ def require_ready():
         raise HTTPException(503, f"準備中です：{STATE['load_message']}")
     if STATE["load_error"]:
         raise HTTPException(500, f"モデルの読み込みに失敗しました：{STATE['load_error']}")
+
+
+def require_lora(lid: Optional[str]):
+    if lid and lid not in LORAS:
+        raise HTTPException(410, "学習した画風が見つかりません。Colabが止まると消えるので、もう一度学習してください")
 
 
 def require_ref(rid: Optional[str]):
@@ -1496,6 +1692,8 @@ def job_status(job_id: str):
     if not job:
         raise HTTPException(404, "ジョブが見つかりません（サーバーが再起動した可能性があります）")
     out = {k: job[k] for k in ("id", "kind", "status", "progress", "eta", "message", "result", "error")}
+    if job.get("partial") and job["status"] != "done":
+        out["partial"] = job["partial"]
     if job["status"] == "done" and job["kind"] == "panel" and not job.get("delivered"):
         # 描いた絵はアプリに渡したら少し後に消す（Colab にも残さない）
         job["delivered"] = time.time()
@@ -1540,6 +1738,8 @@ def build_prompt(req: PanelReq) -> str:
         # 画風タグを先頭に置いて少し強める（compel が使えないときは括弧がそのまま入るので外す）
         st = re.sub(r"[()]", "", st)
         body = (f"({st}){STYLE_WEIGHT}, " if MODELS.compel is not None else f"{st}, ") + body
+    if req.lora_id:
+        body = f"{LORA_TRIGGER}, " + body
     return body
 
 
@@ -1591,7 +1791,8 @@ def draw_panel(req: PanelReq, tr: Optional[Tracker] = None) -> Dict[str, Any]:
                 tr.update(s / total * 0.95, f"描いています（{s}/{total}）")
 
         img = MODELS.generate(prompt, negative, w, h, seed, steps, req.cfg,
-                              req.ref_id if use_ref else None, req.mode, req.strength, on_step)
+                              req.ref_id if use_ref else None, req.mode, req.strength, on_step,
+                              lora_id=req.lora_id, lora_scale=req.lora_scale)
         # 実際の速さで目安を直す
         try:
             prof = SPEED[STATE["profile"]]
@@ -1613,6 +1814,7 @@ def panel(req: PanelReq):
     require_ready()
     if req.ref_id and req.strength > 0:
         require_ref(req.ref_id)
+    require_lora(req.lora_id)
     with GPU_LOCK:
         return draw_panel(req)
 
@@ -1623,6 +1825,7 @@ def panel_job(req: PanelReq):
     require_ready()
     if req.ref_id and req.strength > 0:
         require_ref(req.ref_id)
+    require_lora(req.lora_id)
     job = new_job("panel")
 
     def fn(job):
@@ -1634,6 +1837,386 @@ def panel_job(req: PanelReq):
 
     run_job(job, fn)
     return {"job_id": job["id"], "estimate": round(panel_seconds(req.steps), 1)}
+
+
+# ---------------------------------------------------------------- 画風の学習（LoRA）
+# 読み込んだ漫画のページからコマを自動で切り出し、人物（顔・上半身・全身）と背景を選んで
+# 説明を付け、その画風を SDXL に覚えさせる。学習したファイルは Colab の中だけに置く。
+LORA_DIR = os.environ.get("MANGA_LORA_DIR", "/content/mm_lora")
+LORA_TRIGGER = "mmstyle"
+LORAS: Dict[str, Dict[str, Any]] = {}  # lora_id -> 情報
+
+
+class LoraReq(BaseModel):
+    ref_id: str
+    steps: int = 0  # 0 = おまかせ
+    max_samples: int = 0  # 0 = おまかせ
+
+
+LORA_CAPTION_PROMPT = """添付の{n}枚は、漫画のページから切り出したコマです（添付の順に番号1〜{n}）。
+画風を学習させるための説明を付けます。1枚ずつ次の2つを答えてください。
+- kind: いちばん大きく写っている人物の写り方。
+  "face"＝顔のアップ、"upper"＝上半身・バストアップ、"full"＝全身かほぼ全身、
+  "scene"＝人物がいないか小さい（背景・物・風景）、
+  "text"＝文字や吹き出し・効果音がほとんど、白紙、目次や広告
+- tags: 写っている内容を英語のDanbooruタグでカンマ区切り8〜15個。
+  人数（1girl, 2boys など）、髪型・髪の色、体つき、服装、表情、ポーズ、アングル、背景。
+  白黒かカラーかは書かない。線の太さなど画風そのものも書かない。吹き出しがあれば speech bubble を入れる。
+出力はJSONのみ：{{"items": [{{"i": 1, "kind": "upper", "tags": "1girl, long hair, ..."}}]}}"""
+
+
+def find_panels(img: Image.Image) -> List[tuple]:
+    """ページの白い余白（コマの間）で縦横に切り分けて、コマの枠を返す（元画像の座標）。"""
+    import numpy as np
+    W, H = img.size
+    s = min(1.0, 1000 / max(W, H))
+    g = img.convert("L")
+    if s < 1:
+        g = g.resize((max(1, int(W * s)), max(1, int(H * s))), Image.BILINEAR)
+    a = np.asarray(g, dtype=np.uint8)
+    ink = a < 215
+    h, w = ink.shape
+    out = []
+
+    def gaps(sub, axis, min_gap):
+        """ほぼ白い行（列）が min_gap 以上続く所の真ん中を返す（端は除く）。
+        絵がはみ出して一部だけ黒い行も、黒い部分の幅が狭ければ余白とみなす。"""
+        line = sub if axis == 0 else sub.T
+        n, m = line.shape
+        frac = line.mean(1)
+        has = line.any(1)
+        first = np.where(has, np.argmax(line, 1), 0)
+        last = np.where(has, m - 1 - np.argmax(line[:, ::-1], 1), 0)
+        span = np.where(has, last - first + 1, 0)
+        blank = (frac < 0.012) | (span < 0.15 * m)
+        cuts, i = [], 0
+        while i < n:
+            if blank[i]:
+                j = i
+                while j < n and blank[j]:
+                    j += 1
+                if i > 0 and j < n and j - i >= min_gap:
+                    cuts.append((i + j) // 2)
+                i = j
+            else:
+                i += 1
+        return cuts
+
+    def cut(x0, y0, x1, y1, depth):
+        sub = ink[y0:y1, x0:x1]
+        if sub.size == 0:
+            return
+        rows = np.where(sub.mean(1) > 0.012)[0]
+        cols = np.where(sub.mean(0) > 0.012)[0]
+        if len(rows) == 0 or len(cols) == 0:
+            return
+        y0, y1 = y0 + int(rows[0]), y0 + int(rows[-1]) + 1
+        x0, x1 = x0 + int(cols[0]), x0 + int(cols[-1]) + 1
+        sub = ink[y0:y1, x0:x1]
+        min_gap = max(3, int(0.006 * max(h, w)))
+        if depth < 8:
+            ys = gaps(sub, 0, min_gap)
+            if ys:
+                edges = [0] + ys + [y1 - y0]
+                for a0, a1 in zip(edges, edges[1:]):
+                    cut(x0, y0 + a0, x1, y0 + a1, depth + 1)
+                return
+            xs = gaps(sub, 1, min_gap)
+            if xs:
+                edges = [0] + xs + [x1 - x0]
+                for a0, a1 in zip(edges, edges[1:]):
+                    cut(x0 + a0, y0, x0 + a1, y1, depth + 1)
+                return
+        out.append((x0, y0, x1, y1))
+
+    cut(0, 0, w, h, 0)
+    page_area = float(w * h)
+    boxes = []
+    for (x0, y0, x1, y1) in out:
+        bw, bh = x1 - x0, y1 - y0
+        if bw * bh < page_area * 0.025 or min(bw, bh) < 60 or max(bw / bh, bh / bw) > 4.0:
+            continue
+        # 枠線が入らないよう少し内側を使う
+        mx, my = int(bw * 0.015) + 1, int(bh * 0.015) + 1
+        boxes.append((int((x0 + mx) / s), int((y0 + my) / s), int((x1 - mx) / s), int((y1 - my) / s)))
+    if not boxes:  # コマに分けられない（1枚絵など）はページ全体
+        boxes = [(0, 0, W, H)]
+    return boxes
+
+
+def is_mono(img: Image.Image) -> bool:
+    import numpy as np
+    hsv = np.asarray(img.convert("RGB").resize((96, 96)).convert("HSV"), dtype=np.float32)
+    return float((hsv[..., 1] / 255.0).mean()) < 0.08
+
+
+def lora_bucket(w: int, h: int, cap: int) -> tuple:
+    """切り出した絵の大きさに合わせた学習サイズ（64の倍数）。小さい絵は大きく引き伸ばさない。"""
+    area = min(cap * cap, max(640 * 640, w * h * 1.44))
+    r = w / h
+    bw = int(round(math.sqrt(area * r) / 64)) * 64
+    bh = int(round(math.sqrt(area / r) / 64)) * 64
+    return max(512, min(bw, 1536)), max(512, min(bh, 1536))
+
+
+def fit_crop(img: Image.Image, bw: int, bh: int) -> Image.Image:
+    """縦横比を合わせて中央を切り、学習サイズにする。"""
+    w, h = img.size
+    r = bw / bh
+    if w / h > r:
+        nw = int(h * r)
+        img = img.crop(((w - nw) // 2, 0, (w - nw) // 2 + nw, h))
+    else:
+        nh = int(w / r)
+        img = img.crop((0, (h - nh) // 2, w, (h - nh) // 2 + nh))
+    return img.resize((bw, bh), Image.LANCZOS)
+
+
+def choose_samples(items: List[Dict[str, Any]], k: int) -> List[Dict[str, Any]]:
+    """顔3・上半身4・全身3 くらいの割合に、背景を1割ほど混ぜて選ぶ。"""
+    want = {"face": 0.27, "upper": 0.36, "full": 0.27, "scene": 0.10}
+    pools = {kd: [it for it in items if it["kind"] == kd] for kd in want}
+    for p in pools.values():
+        random.Random(7).shuffle(p)
+    chosen: List[Dict[str, Any]] = []
+    for kd, r in want.items():
+        chosen += pools[kd][:int(round(k * r))]
+    # 足りない分は残りの人物のコマで埋める
+    rest = [it for kd in ("upper", "full", "face", "scene") for it in pools[kd] if it not in chosen]
+    chosen += rest[:max(0, k - len(chosen))]
+    return chosen[:k]
+
+
+def thumb_b64(img: Image.Image, side: int = 200) -> str:
+    return image_to_b64(shrink(img, side), "JPEG", 80)
+
+
+def lora_prior(profile: str, n_crops: int, n_cap: int, steps: int, per_batch: int) -> Dict[str, float]:
+    batches = math.ceil(n_cap / per_batch)
+    return {
+        "crop": 1 + n_crops * 0.004 + n_crops * sp("enc") * 0.5,
+        "caption": MODELS.swap_cost("llm") + batches * (per_batch * sp("img_read") * 0.5 + 45 * per_batch / sp("tok")),
+        "prep": MODELS.swap_cost("sd") + 6 + n_cap * 0.25,
+        "train": steps * sp("lora_step"),
+        "save": 4 + panel_seconds(),
+    }
+
+
+@app.post("/lora/train")
+def lora_train(req: LoraReq):
+    """参考画像（漫画のページ）から画風を学習する。"""
+    require_ready()
+    require_ref(req.ref_id)
+    rid = req.ref_id
+    n_pages = len(REFS[rid]["jpegs"])
+    if n_pages == 0:
+        raise HTTPException(400, "参考画像がありません")
+    for j in JOBS.values():
+        if j["kind"] == "lora" and j["status"] in ("queued", "running"):
+            raise HTTPException(409, "画風の学習はすでに進んでいます")
+    large = (STATE["profile"] == "large") or MOCK
+    cap_side = 1024 if large else 832
+    n_cap = 120 if large else 80  # 説明を付ける候補の数
+    per = 6 if large else 4
+    k = req.max_samples or (100 if large else 70)
+    job = new_job("lora")
+    lid = "s" + uuid.uuid4().hex[:8]
+
+    def fn(job):
+        tr = job_tracker(job)
+        job["_tracker"] = tr
+        est_crops = n_pages * 5
+        steps0 = req.steps or (1200 if large else 800)
+        pri = lora_prior(STATE["profile"] or "small", est_crops, n_cap, steps0, per)
+        for key in ("crop", "caption", "prep", "train", "save"):
+            tr.add(key, pri[key])
+        if not large:
+            tr.add("reload", sp("load_llm"), timed=True)
+
+        def check_cancel():
+            if job.get("cancel"):
+                raise RuntimeError("学習を止めました")
+
+        # 1) コマを切り出す
+        tr.stage("crop", f"ページ {n_pages}枚からコマを切り出しています")
+        boxes = []
+        for pi in range(n_pages):
+            page = ref_image(rid, pi)
+            for b in find_panels(page):
+                boxes.append((pi, b))
+            if pi % 4 == 0:
+                tr.update(0.5 * (pi + 1) / n_pages, f"コマを切り出しています（{pi + 1}/{n_pages}ページ・{len(boxes)}コマ）")
+            check_cancel()
+        if len(boxes) > 1500:  # 多すぎるときは全体から均等に
+            boxes = [boxes[i] for i in even_pick(len(boxes), 1500)]
+
+        def crop_of(item):
+            pi, (x0, y0, x1, y1) = item
+            return ref_image(rid, pi).crop((x0, y0, x1, y1))
+
+        # 似たコマを除き、いろいろなコマを候補に残す
+        tr.update(0.5, f"{len(boxes)}コマから、似たものを除いています")
+        if MOCK:
+            mock_sleep(len(boxes) * sp("enc") * 0.5, None)
+            cand = [boxes[i] for i in even_pick(len(boxes), n_cap)]
+        else:
+            import torch
+            MODELS.use_sd()
+            feats = []
+            for s in range(0, len(boxes), 24):
+                imgs = [crop_of(b) for b in boxes[s:s + 24]]
+                feats.append(MODELS.image_feats(imgs))
+                tr.update(0.5 + 0.5 * min(1, (s + 24) / len(boxes)))
+                check_cancel()
+            f = torch.cat(feats)
+            keep = []
+            for i in range(f.shape[0]):  # ほぼ同じコマ（同じ絵の使い回しなど）を除く
+                if keep and float((f[keep] @ f[i]).max()) > 0.96:
+                    continue
+                keep.append(i)
+            sub = f[keep]
+            pick = farthest_points(sub, n_cap)
+            cand = [boxes[keep[i]] for i in sorted(pick)]
+        log(f"LoRA: {n_pages}ページ → {len(boxes)}コマ → 候補 {len(cand)}コマ")
+
+        # 2) 人物の写り方を見分けて説明を付ける
+        tr.set_prior("caption", lora_prior(STATE["profile"] or "small", 0, len(cand), steps0, per)["caption"])
+        tr.stage("caption", f"{len(cand)}コマの人物の写り方（顔・上半身・全身）を見分けています")
+        items = []
+        groups = [cand[i:i + per] for i in range(0, len(cand), per)]
+        for gi, grp in enumerate(groups):
+            check_cancel()
+            done_n = gi * per
+            if MOCK:
+                mock_sleep(per * sp("img_read") * 0.5 + 45 * per / sp("tok"), None)
+                rnd = random.Random(gi)
+                res = {"items": [{"i": j + 1, "kind": rnd.choice(["face", "upper", "upper", "full", "scene", "text"]),
+                                  "tags": "1girl, short hair, school uniform, smile"} for j in range(len(grp))]}
+            else:
+                imgs = [crop_of(b) for b in grp]
+                try:
+                    res = MODELS.chat_json(LORA_CAPTION_PROMPT.format(n=len(imgs)), imgs,
+                                           max_new_tokens=70 * len(imgs) + 60, max_side=512, retries=1,
+                                           on_tokens=lambda t: tr.update(min(0.999, (done_n + min(per, t / 45)) / len(cand))))
+                except Exception as e:
+                    log(f"説明付けに失敗（{gi + 1}組目）: {e}")
+                    continue
+            got = {}
+            for it in (res.get("items") if isinstance(res, dict) else res) or []:
+                try:
+                    got[int(it.get("i"))] = it
+                except Exception:
+                    pass
+            for j, b in enumerate(grp):
+                it = got.get(j + 1)
+                if not it:
+                    continue
+                kind = str(it.get("kind", "")).strip().lower()
+                if kind not in ("face", "upper", "full", "scene"):
+                    continue
+                tags = re.sub(r"\s+", " ", str(it.get("tags", ""))).strip(" ,")
+                items.append({"box": b, "kind": kind, "tags": tags})
+            tr.update(min(1.0, (gi + 1) / len(groups)),
+                      f"人物の写り方を見分けています（{min(len(cand), (gi + 1) * per)}/{len(cand)}コマ）")
+        samples = choose_samples(items, k)
+        counts = {kd: sum(1 for s in samples if s["kind"] == kd) for kd in ("face", "upper", "full", "scene")}
+        if len(samples) < 10:
+            raise RuntimeError(f"学習に使える人物のコマが少なすぎます（{len(samples)}コマ）。もっと多くのページを入れてください")
+        if req.steps:
+            steps = req.steps
+        elif large:
+            steps = int(max(800, min(1500, len(samples) * 12)))
+        else:
+            steps = int(max(600, min(1000, len(samples) * 10)))
+        tr.set_prior("train", steps * sp("lora_step"))
+        thumbs = []
+        for kd, m in (("face", 4), ("upper", 4), ("full", 4), ("scene", 2)):
+            for s in [s for s in samples if s["kind"] == kd][:m]:
+                thumbs.append({"kind": kd, "image": thumb_b64(crop_of(s["box"]))})
+        job["partial"] = {"counts": counts, "thumbs": thumbs, "samples": len(samples), "pages": n_pages,
+                          "panels": len(boxes)}
+
+        # 3) 学習の準備（絵と説明を数値にしておく）
+        tr.stage("prep", f"学習の準備をしています（{len(samples)}コマ）")
+        data = []
+        for si, s in enumerate(samples):
+            img = crop_of(s["box"])
+            w, h = img.size
+            bw, bh = lora_bucket(w, h, cap_side)
+            cap = f"{LORA_TRIGGER}, " + s["tags"]
+            cap += (", monochrome, greyscale" if is_mono(img) else ", color")
+            data.append({"img": img, "size": (w, h), "bucket": (bw, bh), "caption": cap})
+        if MOCK:
+            mock_sleep(len(data) * 0.01 + 0.5, tr)
+            tr.stage("train", f"画風を学習しています（0/{steps}）")
+            for st in range(steps):
+                if st % 10 == 0:
+                    check_cancel()
+                    time.sleep(sp("lora_step") * 10)
+                    tr.update((st + 1) / steps, f"画風を学習しています（{st + 1}/{steps}）")
+            tr.stage("save", "学習した画風で試しに1コマ描いています")
+            mock_sleep(1.0, tr)
+            sample_img = mock_panel(f"{LORA_TRIGGER}, " + samples[0]["tags"], 832, 1216, 1)
+        else:
+            MODELS.train_lora(lid, data, steps, tr, check_cancel)
+            tr.stage("save", "学習した画風で試しに1コマ描いています")
+            ex = next((s for s in samples if s["kind"] == "upper"), samples[0])
+            prompt = f"{LORA_TRIGGER}, {ex['tags']}, " + (MONO_TAGS if is_mono(crop_of(ex['box'])) else "") + f", {QUALITY}"
+            sample_img = MODELS.generate(prompt, BASE_NEG, 832, 1216, 1234, STATE["default_steps"], 5.0,
+                                         None, "style", 0.0, None, lora_id=lid, lora_scale=1.0)
+            if not large:
+                tr.stage("reload", "言語モデルを戻しています")
+                MODELS.reload_llm()
+        LORAS[lid] = {"id": lid, "trigger": LORA_TRIGGER, "created": time.time(), "steps": steps,
+                      "samples": len(samples), "counts": counts, "ref_id": rid,
+                      "file": os.path.join(LORA_DIR, f"{lid}.safetensors")}
+        tr.close("完了")
+        return {"lora_id": lid, "trigger": LORA_TRIGGER, "steps": steps, "samples": len(samples),
+                "pages": n_pages, "panels": len(boxes), "counts": counts, "thumbs": thumbs,
+                "sample": image_to_b64(shrink(sample_img, 768), "JPEG", 88)}
+
+    run_job(job, fn)
+    total = sum(lora_prior(STATE["profile"] or "small", n_pages * 5, n_cap,
+                           (1200 if large else 800), per).values())
+    return {"job_id": job["id"], "estimate": round(total + (0 if large else sp("load_llm")), 1)}
+
+
+@app.get("/lora")
+def lora_list():
+    return {"loras": [{k: v for k, v in L.items() if k != "file"} for L in LORAS.values()]}
+
+
+@app.post("/job/{job_id}/cancel")
+def job_cancel(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "ジョブが見つかりません")
+    if job["status"] == "queued":
+        job["status"] = "cancelled"
+        if job_id in QUEUE:
+            QUEUE.remove(job_id)
+    else:
+        job["cancel"] = True
+    return {"ok": True}
+
+
+def farthest_points(feats, k: int) -> List[int]:
+    """互いに違うものを順に選ぶ（コマの種類を広く拾う）。"""
+    import torch
+    n = feats.shape[0]
+    if n <= k:
+        return list(range(n))
+    center = torch.nn.functional.normalize(feats.mean(0), dim=-1)
+    first = int((feats @ center).argmax())
+    chosen = [first]
+    dist = 1 - feats @ feats[first]
+    dist[first] = -1
+    while len(chosen) < k:
+        j = int(dist.argmax())
+        chosen.append(j)
+        dist = torch.minimum(dist, 1 - feats @ feats[j])
+        dist[chosen] = -1
+    return chosen
 
 
 # ---------------------------------------------------------------- 起動

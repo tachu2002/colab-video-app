@@ -137,7 +137,7 @@ import subprocess, time, json, os
 MM_INSTALL_SEC = float(json.load(open(MM_CONF)).get("install_sec", 120)) if os.path.exists(MM_CONF) else 120.0
 mm_set(state="installing", step=1, message="必要な部品を入れています", progress=0.0, eta=MM_INSTALL_SEC)
 _t0 = time.time()
-_cmd = ('pip install -q -U diffusers transformers accelerate safetensors bitsandbytes compel fastapi '
+_cmd = ('pip install -q -U diffusers transformers accelerate safetensors bitsandbytes compel peft fastapi '
         '"uvicorn[standard]" pillow huggingface_hub && '
         'wget -q -O /content/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 '
         '&& chmod +x /content/cloudflared')
