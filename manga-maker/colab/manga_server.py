@@ -6,7 +6,7 @@
 - あらすじの自動作成（おまかせ／同じ話を別キャラで／続きを予想）
 - あらすじ → ネーム（コマ割り・構図・セリフ）生成（Qwen3-VL）
 - コマ画像の生成（SDXL アニメ系モデル + IP-Adapter Plus で画風を維持）
-- 画風の学習（漫画のページからコマを自動で切り出して LoRA を作る。Colab の中だけに置く）
+- 画風の学習（漫画のページからコマを自動で切り出して LoRA を作る。本人の Google ドライブに残し、次回は選んで読み出せる）
 - すべての処理で進み具合と残り時間を返す
 
 環境変数 MANGA_MOCK=1 で GPU なしの動作確認用モードになる。
@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
@@ -740,6 +740,11 @@ class Models:
             e = enc(pixel).image_embeds.float()
         return torch.nn.functional.normalize(e, dim=-1).cpu()
 
+    def load_lora_file(self, lid: str, path: str):
+        d, f = os.path.split(path)
+        self.pipe.load_lora_weights(d, weight_name=f, adapter_name=lid)
+        self.adapters.add(lid)
+
     def apply_lora(self, lora_id: Optional[str], scale: float):
         if not self.adapters:
             return
@@ -886,7 +891,7 @@ class Models:
                 pipe.enable_model_cpu_offload()
             self._empty()
         self.adapters.add(lid)
-        # 3) Colab の中だけに保存（アプリにも外部にも送らない）
+        # 3) まず Colab の中に保存（このあとドライブにも写す）
         try:
             from peft.utils import get_peft_model_state_dict
             from diffusers.utils import convert_state_dict_to_diffusers
@@ -1299,6 +1304,7 @@ def health():
         "est": {"panel": round(panel_seconds(), 1), "tok": round(sp("tok"), 1)} if STATE["profile"] or MOCK else None,
         "uptime": round(time.time() - STATE["started_at"]),
         "loras": list(LORAS.keys()),
+        "lora_saved": lora_saved_ids(),
     }
 
 
@@ -1310,8 +1316,8 @@ def require_ready():
 
 
 def require_lora(lid: Optional[str]):
-    if lid and lid not in LORAS:
-        raise HTTPException(410, "学習した画風が見つかりません。Colabが止まると消えるので、もう一度学習してください")
+    if lid and lid not in LORAS and not lora_saved_meta(lid):
+        raise HTTPException(410, "学習した画風が見つかりません。ドライブから消したか、保存できなかった可能性があります。もう一度学習してください")
 
 
 def require_ref(rid: Optional[str]):
@@ -1756,6 +1762,10 @@ def panel_args(req: PanelReq):
 
 def draw_panel(req: PanelReq, tr: Optional[Tracker] = None) -> Dict[str, Any]:
     """GPU_LOCK を持った状態で呼ぶ。"""
+    if req.lora_id and req.lora_id not in LORAS:
+        if tr:
+            tr.update(0, "ドライブから画風を読み出しています")
+        ensure_lora(req.lora_id)
     w, h, seed, prompt, negative, steps = panel_args(req)
     use_ref = bool(req.ref_id and req.strength > 0)
     t0 = time.time()
@@ -1843,14 +1853,85 @@ def panel_job(req: PanelReq):
 # 読み込んだ漫画のページからコマを自動で切り出し、人物（顔・上半身・全身）と背景を選んで
 # 説明を付け、その画風を SDXL に覚えさせる。学習したファイルは Colab の中だけに置く。
 LORA_DIR = os.environ.get("MANGA_LORA_DIR", "/content/mm_lora")
+# 学習した画風を残しておく Google ドライブのフォルダ（ノートブックが渡す）。本人のドライブだけに置き、共有はしない
+LORA_DRIVE = os.environ.get("MANGA_LORA_DRIVE", "")
 LORA_TRIGGER = "mmstyle"
 LORAS: Dict[str, Dict[str, Any]] = {}  # lora_id -> 情報
 
 
 class LoraReq(BaseModel):
     ref_id: str
+    name: str = ""  # ドライブに残すときの名前
     steps: int = 0  # 0 = おまかせ
     max_samples: int = 0  # 0 = おまかせ
+
+
+class LoraLoadReq(BaseModel):
+    lora_id: str
+
+
+def lora_meta_path(lid: str) -> str:
+    return os.path.join(LORA_DRIVE, f"{lid}.json")
+
+
+def lora_saved_ids() -> List[str]:
+    if not LORA_DRIVE or not os.path.isdir(LORA_DRIVE):
+        return []
+    try:
+        return [f[:-5] for f in os.listdir(LORA_DRIVE)
+                if f.endswith(".json") and os.path.exists(os.path.join(LORA_DRIVE, f[:-5] + ".safetensors"))]
+    except Exception:
+        return []
+
+
+def lora_saved_meta(lid: str) -> Optional[Dict[str, Any]]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", lid or ""):
+        return None
+    p = lora_meta_path(lid) if LORA_DRIVE else ""
+    if not p or not os.path.exists(p) or not os.path.exists(p[:-5] + ".safetensors"):
+        return None
+    try:
+        return json.load(open(p, encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def save_lora_to_drive(lid: str, meta: Dict[str, Any]) -> bool:
+    """学習した画風をドライブに残す（次に Colab を起動したときも選んで使える）。"""
+    if not LORA_DRIVE:
+        return False
+    try:
+        import shutil
+        os.makedirs(LORA_DRIVE, exist_ok=True)
+        src = os.path.join(LORA_DIR, f"{lid}.safetensors")
+        dst = os.path.join(LORA_DRIVE, f"{lid}.safetensors")
+        shutil.copyfile(src, dst + ".part")
+        os.replace(dst + ".part", dst)
+        with open(lora_meta_path(lid), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
+        return True
+    except Exception as e:
+        log(f"ドライブへの保存に失敗: {e}")
+        return False
+
+
+def ensure_lora(lid: str):
+    """まだ読み込んでいない画風をドライブから読み込む（GPU_LOCK を持った状態で呼ぶ）。"""
+    if lid in LORAS and (MOCK or lid in MODELS.adapters):
+        return
+    meta = lora_saved_meta(lid)
+    if not meta:
+        raise RuntimeError("学習した画風が見つかりません")
+    if not MOCK:
+        import shutil
+        os.makedirs(LORA_DIR, exist_ok=True)
+        local = os.path.join(LORA_DIR, f"{lid}.safetensors")
+        if not os.path.exists(local):
+            shutil.copyfile(os.path.join(LORA_DRIVE, f"{lid}.safetensors"), local)
+        MODELS.load_lora_file(lid, local)
+    LORAS[lid] = {k: v for k, v in meta.items() if k not in ("thumbs", "sample")}
+    LORAS[lid]["file"] = os.path.join(LORA_DIR, f"{lid}.safetensors")
+    log(f"ドライブから画風を読み込みました: {meta.get('name') or lid}")
 
 
 LORA_CAPTION_PROMPT = """添付の{n}枚は、漫画のページから切り出したコマです（添付の順に番号1〜{n}）。
@@ -2157,6 +2238,9 @@ def lora_train(req: LoraReq):
             tr.stage("save", "学習した画風で試しに1コマ描いています")
             mock_sleep(1.0, tr)
             sample_img = mock_panel(f"{LORA_TRIGGER}, " + samples[0]["tags"], 832, 1216, 1)
+            os.makedirs(LORA_DIR, exist_ok=True)
+            with open(os.path.join(LORA_DIR, f"{lid}.safetensors"), "wb") as f:
+                f.write(b"mock")
         else:
             MODELS.train_lora(lid, data, steps, tr, check_cancel)
             tr.stage("save", "学習した画風で試しに1コマ描いています")
@@ -2167,12 +2251,16 @@ def lora_train(req: LoraReq):
             if not large:
                 tr.stage("reload", "言語モデルを戻しています")
                 MODELS.reload_llm()
-        LORAS[lid] = {"id": lid, "trigger": LORA_TRIGGER, "created": time.time(), "steps": steps,
-                      "samples": len(samples), "counts": counts, "ref_id": rid,
-                      "file": os.path.join(LORA_DIR, f"{lid}.safetensors")}
+        name = (req.name or "").strip()[:40] or time.strftime("%m/%d %H:%M の画風", time.localtime(time.time() + 9 * 3600))
+        meta = {"id": lid, "name": name, "trigger": LORA_TRIGGER, "created": time.time(), "steps": steps,
+                "samples": len(samples), "pages": n_pages, "panels": len(boxes), "counts": counts,
+                "thumbs": thumbs, "sample": image_to_b64(shrink(sample_img, 384), "JPEG", 82)}
+        saved = save_lora_to_drive(lid, meta)
+        LORAS[lid] = {k: v for k, v in meta.items() if k not in ("thumbs", "sample")}
+        LORAS[lid]["file"] = os.path.join(LORA_DIR, f"{lid}.safetensors")
         tr.close("完了")
-        return {"lora_id": lid, "trigger": LORA_TRIGGER, "steps": steps, "samples": len(samples),
-                "pages": n_pages, "panels": len(boxes), "counts": counts, "thumbs": thumbs,
+        return {"lora_id": lid, "name": name, "trigger": LORA_TRIGGER, "steps": steps, "samples": len(samples),
+                "pages": n_pages, "panels": len(boxes), "counts": counts, "thumbs": thumbs, "saved": saved,
                 "sample": image_to_b64(shrink(sample_img, 768), "JPEG", 88)}
 
     run_job(job, fn)
@@ -2183,7 +2271,60 @@ def lora_train(req: LoraReq):
 
 @app.get("/lora")
 def lora_list():
-    return {"loras": [{k: v for k, v in L.items() if k != "file"} for L in LORAS.values()]}
+    """読み込み済みの画風と、ドライブに残してある画風の一覧（新しい順）。"""
+    out = {}
+    for lid in lora_saved_ids():
+        m = lora_saved_meta(lid)
+        if m:
+            m.pop("thumbs", None)
+            m["saved"] = True
+            out[lid] = m
+    for lid, L in LORAS.items():
+        m = out.get(lid) or {k: v for k, v in L.items() if k != "file"}
+        m["loaded"] = True
+        out[lid] = m
+    items = sorted(out.values(), key=lambda m: -float(m.get("created") or 0))
+    return {"loras": items, "drive": bool(LORA_DRIVE)}
+
+
+@app.post("/lora/load")
+def lora_load(req: LoraLoadReq):
+    """ドライブに残した画風を読み込む。"""
+    require_ready()
+    lid = req.lora_id
+    meta = lora_saved_meta(lid)
+    if lid not in LORAS and not meta:
+        raise HTTPException(410, "この画風はドライブに見つかりません")
+    job = new_job("lora_load")
+
+    def fn(job):
+        tr = job_tracker(job)
+        job["_tracker"] = tr
+        tr.add("load", 8, timed=True)
+        tr.stage("load", "ドライブから画風を読み出しています")
+        if MOCK:
+            mock_sleep(1.0, tr)
+        ensure_lora(lid)
+        tr.close("完了")
+        m = dict(meta or {k: v for k, v in LORAS[lid].items() if k != "file"})
+        m["lora_id"] = lid
+        return m
+
+    run_job(job, fn)
+    return {"job_id": job["id"], "estimate": 8}
+
+
+@app.post("/lora/{lora_id}/delete")
+def lora_delete(lora_id: str):
+    """ドライブに残した画風を消す（この Colab で読み込み済みのものは、止めるまで使える）。"""
+    if not lora_saved_meta(lora_id):
+        raise HTTPException(404, "この画風はドライブに見つかりません")
+    for ext in (".json", ".safetensors"):
+        try:
+            os.remove(os.path.join(LORA_DRIVE, lora_id + ext))
+        except FileNotFoundError:
+            pass
+    return {"ok": True}
 
 
 @app.post("/job/{job_id}/cancel")

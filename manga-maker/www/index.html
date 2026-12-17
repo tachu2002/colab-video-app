@@ -128,6 +128,12 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
 .lthumbs img{width:100%;height:100%;object-fit:cover;display:block}
 .lthumbs figcaption{position:absolute;left:0;right:0;bottom:0;font-size:10.5px;padding:1px 4px;background:rgba(0,0,0,.55);color:#fff}
 .lsample{display:block;width:100%;max-width:340px;margin:10px auto 0;border-radius:10px;animation:fade .4s}
+.lsaved{display:flex;align-items:center;gap:10px;padding:8px;border:1px solid var(--line);border-radius:12px;margin-top:8px;background:var(--panel2);animation:slideDown .25s var(--ease) both;transition:border-color .2s,transform .15s}
+.lsaved.on{border-color:var(--ok)}
+.lsaved:active{transform:scale(.99)}
+.lsaved img{width:52px;height:52px;object-fit:cover;border-radius:8px;flex:none;background:var(--panel)}
+.lsaved .lmeta{flex:1;min-width:0;font-size:13px;line-height:1.5}
+.lsaved .lmeta b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lcounts{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .lcounts span{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--panel2);border:1px solid var(--line)}
 .sticky-gen{position:sticky;bottom:calc(66px + env(safe-area-inset-bottom));z-index:10}
@@ -277,11 +283,17 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
 
   <div class="card" id="loraCard">
     <h2><span class="n">★</span>画風を覚えさせる（学習）</h2>
-    <p class="hint">参考画像の漫画からコマを自動で切り出し（顔のアップ・上半身・全身・背景）、その画風と体つきをColabに覚えさせます。カラーページもそのまま使います。かかる時間はL4で約30分、T4で約1時間です。学習した画風はColabの中だけに置き、Colabを止めると消えます。</p>
-    <button class="btn block" id="btnLora">画風を学習する</button>
+    <p class="hint">参考画像の漫画からコマを自動で切り出し（顔のアップ・上半身・全身・背景）、その画風と体つきをColabに覚えさせます。カラーページもそのまま使います。かかる時間はL4で約30分、T4で約1時間です。学習した画風はあなたのGoogleドライブ（MangaMaker/lora）に保存し、次からは学習せずに一覧から選んで使えます。</p>
+    <label class="f">名前（任意）</label>
+    <input type="text" id="loraName" maxlength="40" placeholder="例：〇〇の画風">
+    <button class="btn block" id="btnLora" style="margin-top:10px">画風を学習する</button>
     <button class="btn block ghost" id="btnLoraStop" style="display:none;margin-top:8px">学習を止める</button>
     <div id="loraProg"></div>
     <div id="loraResult"></div>
+    <div id="loraSavedBox" style="display:none">
+      <label class="f">ドライブに保存した画風</label>
+      <div id="loraSaved"></div>
+    </div>
     <div id="loraUse" style="display:none">
       <label class="f">学習した画風</label>
       <div class="chips" id="loraChips">
@@ -813,7 +825,7 @@ async function connect(silent = false, auto = false) {
     if (h.ok) {
       const was = server.ok; server.ok = true; server.url = S.url;
       if (!was) toast(S.demo ? "デモモードで動いています" : "Colab につながりました。描けます", "ok");
-      checkLoraAlive(); keepAlive(); resumeLora();
+      checkLoraAlive(); keepAlive(); resumeLora(); fetchLoraList();
     } else { server.ok = false; if (!h.error) watchHealth(); }
   } catch (e) {
     server.ok = false;
@@ -1070,7 +1082,7 @@ const KIND_JA = { face: "顔", upper: "上半身", full: "全身", scene: "背�
 function checkLoraAlive() {
   const h = server.info;
   if (!P.lora || P.lora.lost || !h || !Array.isArray(h.loras) || loraJob) return;
-  if (!h.loras.includes(P.lora.id)) { P.lora.lost = true; saveSoon(); renderLora(); toast("Colabが止まったため、学習した画風が消えました。使うにはもう一度学習してください", "", 6000); }
+  if (!h.loras.includes(P.lora.id) && !(h.lora_saved || []).includes(P.lora.id)) { P.lora.lost = true; saveSoon(); renderLora(); toast("学習した画風がドライブに見つかりません。一覧から選ぶか、もう一度学習してください", "", 6000); }
 }
 function loraCountsHtml(c) {
   return `<div class="lcounts">${Object.keys(KIND_JA).map(k => `<span>${KIND_JA[k]} ${c[k] || 0}</span>`).join("")}</div>`;
@@ -1084,11 +1096,11 @@ function renderLora() {
   $("#loraUse").style.display = L && !L.lost ? "" : "none";
   if (!L) { box.innerHTML = ""; return; }
   if (L.lost) {
-    box.innerHTML = `<div class="result" style="background:rgba(255,190,80,.08);border-color:rgba(255,190,80,.35)"><b>学習した画風は消えています</b><br>Colabを止めると消えるため、使うにはもう一度「画風を学習する」を押してください。</div>`;
+    box.innerHTML = `<div class="result" style="background:rgba(255,190,80,.08);border-color:rgba(255,190,80,.35)"><b>学習した画風が見つかりません</b><br>ドライブから消したか、保存できなかった可能性があります。下の一覧から選ぶか、もう一度「画風を学習する」を押してください。</div>`;
     return;
   }
   const changed = L.refsSig && L.refsSig !== refsSig();
-  box.innerHTML = `<div class="result"><b>✓ 学習済み</b>（${L.samples}コマで学習・${L.pages}ページから${L.panels}コマを切り出し）${loraCountsHtml(L.counts || {})}
+  box.innerHTML = `<div class="result"><b>✓ ${esc(L.name || "学習済みの画風")}</b>（${L.samples}コマで学習・${L.pages}ページから${L.panels}コマを切り出し）${loraCountsHtml(L.counts || {})}
     ${changed ? `<div class="mini" style="margin-top:6px">参考画像を入れ替えました。新しい画風にするには学習し直してください。</div>` : ""}
     ${loraThumbsHtml(L.thumbs)}
     ${L.sample ? `<div class="mini" style="margin-top:8px">学習した画風で試しに描いた1コマ</div><img class="lsample" alt="試しに描いたコマ" src="${L.sample}">` : ""}</div>`;
@@ -1114,7 +1126,7 @@ async function trainLora() {
   try {
     const rid = await ensureRef(up); up.done("送りました");
     pr = new Prog("#loraProg", "画風の学習を始めています");
-    const r = await http("/lora/train", { ref_id: rid }, 60000);
+    const r = await http("/lora/train", { ref_id: rid, name: $("#loraName").value.trim() }, 60000);
     loraJob = r.job_id; P.loraJob = r.job_id; saveSoon();
     pr.set(0, r.estimate, "画風の学習を始めています");
     $("#btnLoraStop").style.display = "";
@@ -1133,14 +1145,63 @@ async function trainLora() {
   }
 }
 function finishLora(res) {
-  P.lora = { id: res.lora_id, samples: res.samples, pages: res.pages, panels: res.panels, steps: res.steps,
+  P.lora = { id: res.lora_id, name: res.name || "", samples: res.samples, pages: res.pages, panels: res.panels, steps: res.steps,
     counts: res.counts, thumbs: (res.thumbs || []).map(t => ({ kind: t.kind, url: t.image })), sample: res.sample,
     refsSig: refsSig(), at: Date.now() };
   P.useLora = true; delete $("#loraResult").dataset.partial; saveSoon(); renderLora();
   const ok = document.createElement("div"); ok.style.textAlign = "center";
   ok.innerHTML = `<svg class="check bounce" viewBox="0 0 54 54"><circle cx="27" cy="27" r="24"/><path d="M16 28l7 7 15-16"/></svg>`;
   $("#loraResult").prepend(ok);
-  toast("画風を覚えました。これから描くコマに使います", "ok", 4000);
+  toast(res.saved === false ? "画風を覚えました。ドライブには保存できなかったので、Colabを止めると消えます" : "画風を覚えました。ドライブにも保存したので、次からは一覧から選べます", res.saved === false ? "" : "ok", 5000);
+  $("#loraName").value = "";
+  fetchLoraList();
+}
+/** ドライブに保存した画風の一覧 */
+let loraList = [];
+async function fetchLoraList() {
+  if (!server.ok) return;
+  try { const r = await http("/lora", null, 20000); loraList = (r && r.loras) || []; } catch (_) { return; }
+  renderLoraSaved();
+}
+function fmtDate(sec) { const d = new Date(sec * 1000); return `${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; }
+function renderLoraSaved() {
+  const box = $("#loraSaved"); const items = loraList.filter(m => m.saved);
+  $("#loraSavedBox").style.display = items.length ? "" : "none";
+  box.innerHTML = "";
+  items.forEach((m, i) => {
+    const on = P.lora && !P.lora.lost && P.lora.id === m.id;
+    const d = document.createElement("div"); d.className = "lsaved" + (on ? " on" : ""); d.style.animationDelay = i * 40 + "ms";
+    d.innerHTML = `${m.sample ? `<img alt="" src="${m.sample}">` : `<img alt="">`}<div class="lmeta"><b>${esc(m.name || m.id)}</b><span class="mini">${m.created ? fmtDate(m.created) + "・" : ""}${m.samples || "?"}コマで学習</span></div>
+      <button class="btn small${on ? " ghost" : ""}">${on ? "使用中" : "使う"}</button><button class="btn small ghost danger" aria-label="消す">消す</button>`;
+    const [useBtn, delBtn] = d.querySelectorAll("button");
+    useBtn.disabled = on;
+    useBtn.onclick = () => pickLora(m, useBtn);
+    delBtn.onclick = () => deleteLora(m);
+    box.appendChild(d);
+  });
+}
+async function pickLora(m, btn) {
+  if (loraJob) { toast("学習が終わってから選んでください", "ng"); return; }
+  if (generating) { toast("コマを描き終えてから選んでください", "ng"); return; }
+  btn.disabled = true;
+  const pr = new Prog("#loraProg", "ドライブから画風を読み出しています");
+  try {
+    const r = await http("/lora/load", { lora_id: m.id }, 30000);
+    const res = await waitJob(r.job_id, jobToProg(pr), 800);
+    P.lora = { id: m.id, name: res.name || m.name || "", samples: res.samples, pages: res.pages, panels: res.panels, steps: res.steps,
+      counts: res.counts || {}, thumbs: (res.thumbs || []).map(t => ({ kind: t.kind, url: t.image })), sample: res.sample || m.sample,
+      at: Date.now(), fromDrive: true };
+    P.useLora = true; saveSoon(); pr.done("読み出しました"); renderLora(); renderLoraSaved();
+    toast(`「${P.lora.name || "画風"}」を使います`, "ok");
+  } catch (e) { pr.fail(e.message); toast(e.message, "ng", 5000); btn.disabled = false; }
+}
+async function deleteLora(m) {
+  if (!(await confirmModal(`「${esc(m.name || m.id)}」をドライブから消しますか？<br><span class="mini">消すと、次からは学習し直さないと使えません。</span>`, "消す"))) return;
+  try {
+    await http(`/lora/${m.id}/delete`, {}, 20000);
+    if (P.lora && P.lora.id === m.id && !(server.info && (server.info.loras || []).includes(m.id))) { P.lora.lost = true; saveSoon(); }
+    toast("消しました"); await fetchLoraList(); renderLora();
+  } catch (e) { toast(e.message, "ng"); }
 }
 async function stopLora() {
   if (!loraJob) return;
@@ -2021,7 +2082,7 @@ const Demo = {
   jobs: {}, refs: {}, loras: {},
   async call(path, body) {
     await sleep(150);
-    if (path === "/health") return { ok: true, loading: false, message: "準備完了", gpu: "デモ（GPUなし）", mock: true, profile: null, est: { panel: 3, tok: 50 }, queue: 0, loras: Object.keys(this.loras) };
+    if (path === "/health") return { ok: true, loading: false, message: "準備完了", gpu: "デモ（GPUなし）", mock: true, profile: null, est: { panel: 3, tok: 50 }, queue: 0, loras: Object.keys(this.loras), lora_saved: Object.keys(this.loras) };
     if (path === "/refs") { const id = "demo" + Date.now(); this.refs[id] = (body.images || []).length; return { ref_id: id, count: this.refs[id] }; }
     if (path === "/refs/new") { const id = "demo" + Date.now(); this.refs[id] = 0; return { ref_id: id }; }
     let m = path.match(/^\/refs\/([^/]+)$/);
@@ -2053,10 +2114,16 @@ const Demo = {
           thumbs: kinds.map((k, i) => ({ kind: k, image: this.panel({ width: 300, height: 300, seed: i + 3 }) })) };
         await this.steps(j, 12, i => `画風を学習しています（${(i + 1) * 50}/600）`, 0.3, 0.3, 0.6);
         await this.steps(j, 3, () => "学習した画風で試しに1コマ描いています", 0.3, 0.9, 0.1);
-        const id = "demo" + Date.now().toString(36); this.loras[id] = 1;
-        return { lora_id: id, trigger: "mmstyle", steps: 600, ...j.partial, sample: this.panel({ width: 512, height: 720, seed: 99 }) };
+        const id = "demo" + Date.now().toString(36); const sample = this.panel({ width: 512, height: 720, seed: 99 });
+        this.loras[id] = { id, name: body.name || "デモの画風", created: Date.now() / 1000, steps: 600, ...j.partial, sample, saved: true };
+        return { lora_id: id, name: this.loras[id].name, trigger: "mmstyle", steps: 600, ...j.partial, sample, saved: true };
       }), estimate: 9 };
     }
+    if (path === "/lora") return { loras: Object.values(this.loras).map(m => ({ ...m, thumbs: undefined })).reverse(), drive: true };
+    if (path === "/lora/load") { const m = this.loras[body.lora_id]; if (!m) { const e = new Error("この画風はドライブに見つかりません"); e.status = 410; throw e; }
+      return { ...this.job(async j => { await this.steps(j, 3, () => "ドライブから画風を読み出しています", 0.25); return { ...m, lora_id: m.id }; }), estimate: 1 }; }
+    let md = path.match(/^\/lora\/([^/]+)\/delete$/);
+    if (md) { delete this.loras[md[1]]; return { ok: true }; }
     let mc = path.match(/^\/job\/([^/]+)\/cancel$/);
     if (mc) { const j = this.jobs[mc[1]]; if (j) j.cancel = true; return { ok: true }; }
     if (path.startsWith("/job/")) { const j = this.jobs[path.slice(5)]; return { ...j }; }
@@ -2180,7 +2247,7 @@ function bind() {
     await DB.clear("img"); IMG.clear(); saveSoon(); renderAll(); showView("make"); toast("新しく作れます（参考画像はそのままです）");
   };
 }
-function renderAll() { renderRefs(); renderMake(); renderLora(); renderStory(); renderManga(); renderColab(); }
+function renderAll() { renderRefs(); renderMake(); renderLora(); renderLoraSaved(); renderStory(); renderManga(); renderColab(); }
 /** 古い形式（参考画像を project に直接持っていた）からの引っ越し */
 async function migrateRefs() {
   let moved = 0;

@@ -173,7 +173,7 @@ from IPython.display import display, HTML, clear_output
 
 subprocess.run("pkill -f manga_server.py; pkill -f cloudflared", shell=True)
 mm_set(state="starting", step=2, message="サーバーを起動しています", progress=0.0, eta=20.0, url=None)
-env = dict(os.environ, PORT="7860")
+env = dict(os.environ, PORT="7860", MANGA_LORA_DRIVE=MM_DIR + "/lora")  # 学習した画風はドライブの MangaMaker/lora に残す（共有しない）
 server = subprocess.Popen(["python", "/content/manga_server.py"], env=env,
                           stdout=open("/content/server.log", "w"), stderr=subprocess.STDOUT)
 
@@ -278,6 +278,7 @@ cells = [
 - 初回はモデルのダウンロードに 5〜10分ほどかかります（アプリに残り時間が出ます）。
 - 使っている間はこのページを開いたままにしてください。
 - GPU に合わせて自動で設定を変えます（L4：大きい言語モデル、T4：小さい言語モデル＋省メモリ）。
+- アプリで学習した画風は、ドライブの `MangaMaker/lora` に保存されます（共有はしません）。次に起動したときは、アプリの一覧から選ぶだけで使えます。
 """),
     code(CELL1, form=True),
     code(CELL2, form=True),
