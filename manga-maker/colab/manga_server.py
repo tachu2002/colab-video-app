@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
@@ -37,7 +37,22 @@ LLM_ID = os.environ.get("MANGA_LLM_ID", "")
 LLM_BIG = "Qwen/Qwen3-VL-8B-Instruct"
 LLM_SMALL = "Qwen/Qwen3-VL-4B-Instruct"
 VAE_FIX = "madebyollin/sdxl-vae-fp16-fix"
-SD_ID = os.environ.get("MANGA_SD_ID", "cagliostrolab/animagine-xl-4.0")
+# もとの画像モデル（アプリから切り替えられる）。quality は品質タグ（モデルごとに合言葉が違う）
+SD_MODELS = {
+    "animagine": {"id": "cagliostrolab/animagine-xl-4.0", "name": "Animagine XL 4.0",
+                  "quality": "masterpiece, high score, great score, absurdres"},
+    "illustrious": {"id": "OnomaAIResearch/Illustrious-xl-early-release-v0", "name": "Illustrious XL 0.1",
+                    "quality": "masterpiece, best quality, absurdres"},
+}
+SD_KEY = os.environ.get("MANGA_SD_MODEL", "animagine")
+if SD_KEY not in SD_MODELS:
+    SD_KEY = "animagine"
+SD_ID = os.environ.get("MANGA_SD_ID", SD_MODELS[SD_KEY]["id"])
+
+
+def quality_tags() -> str:
+    return SD_MODELS.get(SD_KEY, {}).get("quality", QUALITY)
+
 IPA_REPO = "h94/IP-Adapter"
 IPA_WEIGHT = "ip-adapter-plus_sdxl_vit-h.safetensors"
 
@@ -51,7 +66,7 @@ BASE_NEG = (
     "lowres, bad anatomy, bad hands, text, speech bubble, letters, words, error, "
     "missing finger, extra digits, fewer digits, cropped, worst quality, low quality, "
     "low score, bad score, average score, signature, watermark, username, blurry, "
-    "multiple views, panels, comic panel border"
+    "multiple views, panels, comic panel border, 3d, realistic"
 )
 QUALITY = "masterpiece, high score, great score, absurdres"
 STYLE_WEIGHT = 1.0  # 画風タグの重み（強すぎると、あらすじの内容より画風の言葉が勝つ）
@@ -351,7 +366,7 @@ BAD_EXT = (".bin", ".onnx", ".ckpt", ".msgpack", ".pb", ".h5", ".pt", ".pth", ".
            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".gitattributes", ".ot")
 
 
-def hf_download_plan() -> List[Dict[str, Any]]:
+def hf_download_plan(only_sd: Optional[str] = None) -> List[Dict[str, Any]]:
     """読み込むモデルのファイル一覧と大きさ（まだ手元にない分）を調べる。"""
     from huggingface_hub import HfApi, try_to_load_from_cache
     api = HfApi()
@@ -361,15 +376,19 @@ def hf_download_plan() -> List[Dict[str, Any]]:
         return [(s.rfilename, int(s.size or 0)) for s in info.siblings]
 
     comps = ("unet/", "text_encoder/", "text_encoder_2/", "tokenizer/", "tokenizer_2/", "scheduler/")
-    wants = [
-        (SD_ID, lambda f: f == "model_index.json" or (
-            f.startswith(comps) and not f.endswith(BAD_EXT) and ".fp16." not in f)),
+    sd_pred = (lambda f: f == "model_index.json" or (
+        f.startswith(comps) and not f.endswith(BAD_EXT) and ".fp16." not in f))
+    if only_sd:
+        wants = [(only_sd, sd_pred)]
+    else:
+        wants = [
+        (SD_ID, sd_pred),
         (VAE_FIX, lambda f: f in ("config.json", "diffusion_pytorch_model.safetensors")),
         (IPA_REPO, lambda f: f in ("models/image_encoder/config.json",
                                    "models/image_encoder/model.safetensors",
                                    "sdxl_models/" + IPA_WEIGHT)),
         (LLM_ID, lambda f: "/" not in f and not f.endswith(BAD_EXT)),
-    ]
+        ]
     plan = []
     for repo, pred in wants:
         files = [(f, s) for f, s in siblings(repo) if pred(f)]
@@ -466,27 +485,7 @@ class Models:
         from transformers import AutoProcessor, CLIPVisionModelWithProjection, AutoModelForImageTextToText
         from diffusers import (StableDiffusionXLPipeline, EulerAncestralDiscreteScheduler,
                                AutoencoderKL)
-        tr.stage("load_sd", "画像モデルを読み込み中（SDXL）")
-        log(tr.msg)
-        image_encoder = CLIPVisionModelWithProjection.from_pretrained(
-            IPA_REPO, subfolder="models/image_encoder", torch_dtype=torch.float16
-        )
-        # fp16 でも黒画像にならない VAE（メモリも節約できる）
-        vae = AutoencoderKL.from_pretrained(VAE_FIX, torch_dtype=torch.float16)
-        pipe = StableDiffusionXLPipeline.from_pretrained(
-            SD_ID, torch_dtype=torch.float16, use_safetensors=True, vae=vae,
-            image_encoder=image_encoder, add_watermarker=False,
-        )
-        pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(pipe.scheduler.config)
-        tr.stage("load_ipa", "画風参照モデルを読み込み中（IP-Adapter）")
-        log(tr.msg)
-        pipe.load_ip_adapter(IPA_REPO, subfolder="sdxl_models", weight_name=IPA_WEIGHT)
-        pipe.set_progress_bar_config(disable=True)
-        try:
-            pipe.enable_vae_slicing()
-            pipe.enable_vae_tiling()
-        except Exception:
-            pass
+        pipe = self.build_sd(SD_ID, tr)
         self.pipe = pipe
 
         tr.stage("load_llm", "言語モデルを読み込み中（" + LLM_ID.split("/")[-1] + "）")
@@ -507,6 +506,85 @@ class Models:
             self.on_gpu = "both"
         self.llm.eval()
         self._make_compel()
+
+    def build_sd(self, sd_id: str, tr: Tracker):
+        import torch
+        from transformers import CLIPVisionModelWithProjection
+        from diffusers import StableDiffusionXLPipeline, EulerAncestralDiscreteScheduler, AutoencoderKL
+        tr.stage("load_sd", "画像モデルを読み込み中（" + sd_id.split("/")[-1] + "）")
+        log(tr.msg)
+        image_encoder = CLIPVisionModelWithProjection.from_pretrained(
+            IPA_REPO, subfolder="models/image_encoder", torch_dtype=torch.float16
+        )
+        # fp16 でも黒画像にならない VAE（メモリも節約できる）
+        vae = AutoencoderKL.from_pretrained(VAE_FIX, torch_dtype=torch.float16)
+        pipe = StableDiffusionXLPipeline.from_pretrained(
+            sd_id, torch_dtype=torch.float16, use_safetensors=True, vae=vae,
+            image_encoder=image_encoder, add_watermarker=False,
+        )
+        pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(pipe.scheduler.config)
+        tr.stage("load_ipa", "画風参照モデルを読み込み中（IP-Adapter）")
+        log(tr.msg)
+        pipe.load_ip_adapter(IPA_REPO, subfolder="sdxl_models", weight_name=IPA_WEIGHT)
+        pipe.set_progress_bar_config(disable=True)
+        try:
+            pipe.enable_vae_slicing()
+            pipe.enable_vae_tiling()
+        except Exception:
+            pass
+        return pipe
+
+    def _place_sd(self):
+        if self.profile == "large":
+            if self.llm is not None and self.on_gpu == "llm":
+                self.llm.to("cpu")
+                self._empty()
+            self.pipe.to("cuda")
+            self.on_gpu = "sd"
+        else:
+            self.pipe.enable_model_cpu_offload()
+            self.on_gpu = "both"
+
+    def switch_sd(self, key: str, tr: Tracker):
+        """もとの画像モデルを入れ替える。失敗したら元のモデルに戻す。"""
+        global SD_ID, SD_KEY
+        new_id = SD_MODELS[key]["id"]
+        old_key, old_id = SD_KEY, SD_ID
+        tr.stage("dl", "モデルを調べています")
+        try:
+            plan = hf_download_plan(only_sd=new_id)
+            missing = sum(p["missing"] for p in plan)
+            tr.set_prior("dl", missing / 120e6 + 2)
+            if missing:
+                tr.stage("dl", f"モデルをダウンロード中（0 / {missing / 1e9:.1f}GB）")
+                hf_download(plan, tr)
+        except Exception as e:
+            raise RuntimeError(f"{SD_MODELS[key]['name']} をダウンロードできませんでした（{e}）")
+        # 古いモデルを先に手放す（T4 は CPU のメモリが少ないので、2つ同時には持てない）
+        try:
+            self.pipe.remove_all_hooks()
+        except Exception:
+            pass
+        self.pipe = None
+        self.compel = None
+        self.adapters = set()
+        self.on_gpu = "llm" if self.profile == "large" and self.llm is not None and self.on_gpu == "llm" else None
+        self._empty()
+        err = None
+        try:
+            self.pipe = self.build_sd(new_id, tr)
+            SD_ID, SD_KEY = new_id, key
+        except Exception as e:
+            err = e
+            log(f"モデルを切り替えられなかったので元に戻します: {e}")
+            self.pipe = self.build_sd(old_id, tr)
+            SD_ID, SD_KEY = old_id, old_key
+        tr.stage("to_gpu", "GPUに載せています")
+        self._place_sd()
+        self._make_compel()
+        STATE["sd_key"] = SD_KEY
+        if err:
+            raise RuntimeError(f"{SD_MODELS[key]['name']} を読み込めなかったので、元のモデルに戻しました（{err}）")
 
     def _make_compel(self):
         try:
@@ -824,8 +902,10 @@ class Models:
         unet.encoder_hid_proj = None
         unet.set_attn_processor(AttnProcessor2_0())
         unet.requires_grad_(False)
+        # 注意（何を描くか）の層に加えて、線やトーンの質感を担う層（ff）にも覚えさせる
         unet.add_adapter(LoraConfig(r=16, lora_alpha=16, init_lora_weights="gaussian",
-                                    target_modules=["to_k", "to_q", "to_v", "to_out.0"]), adapter_name=lid)
+                                    target_modules=["to_k", "to_q", "to_v", "to_out.0",
+                                                    "ff.net.0.proj", "ff.net.2"]), adapter_name=lid)
         params = []
         for n, p in unet.named_parameters():
             if "lora_" in n and f".{lid}." in n:
@@ -835,7 +915,8 @@ class Models:
         sched = DDPMScheduler.from_config(pipe.scheduler.config)
         acp = sched.alphas_cumprod.to(dev)
         vpred = sched.config.prediction_type == "v_prediction"
-        opt = torch.optim.AdamW(params, lr=1e-4, weight_decay=1e-2)
+        LR = 1.5e-4
+        opt = torch.optim.AdamW(params, lr=LR, weight_decay=1e-2)
         try:
             scaler = torch.amp.GradScaler("cuda")
         except Exception:
@@ -858,7 +939,8 @@ class Models:
                 noisy = sched.add_noise(lat, noise, t)
                 target = sched.get_velocity(lat, noise, t) if vpred else noise
                 for g in opt.param_groups:
-                    g["lr"] = 1e-4 * min(1.0, (st + 1) / 50)
+                    # 最初はゆっくり上げ、終わりに向けて少し下げる（絵柄を安定させる）
+                    g["lr"] = LR * min(1.0, (st + 1) / 50) * (0.35 + 0.65 * math.cos(math.pi / 2 * st / max(1, steps)))
                 with torch.autocast("cuda", dtype=torch.float16):
                     pred = unet(noisy, t, encoder_hidden_states=pe,
                                 added_cond_kwargs={"text_embeds": pooled, "time_ids": tids}).sample
@@ -1354,7 +1436,7 @@ class PanelReq(BaseModel):
     strength: float = 0.8
     extra_negative: str = ""
     lora_id: Optional[str] = None  # 学習した画風
-    lora_scale: float = 0.75
+    lora_scale: float = 0.9
 
 
 # ---------------------------------------------------------------- エンドポイント
@@ -1378,6 +1460,8 @@ def health():
         "version": VERSION,
         "llm": LLM_ID,
         "sd": SD_ID,
+        "sd_key": SD_KEY,
+        "sd_models": {k: v["name"] for k, v in SD_MODELS.items()},
         "profile": STATE["profile"],
         "default_steps": STATE["default_steps"],
         "busy": GPU_LOCK.locked(),
@@ -1829,16 +1913,19 @@ def build_prompt(req: PanelReq) -> str:
         # コマの内容（何をしているか・何があるか・どこか）を前に置き、少し強める
         parts.append(f"({re.sub(r'[()]', '', scene)}){SCENE_WEIGHT}" if MODELS.compel is not None else scene)
     parts.extend(appear)
+    if req.lora_id:
+        # 学習した画風を使うときは、学習したときの説明と同じ形にそろえる。
+        # 画風の言葉や品質タグ（masterpiece など）を足すと、もとのモデルの絵柄に引き戻される
+        parts.append("monochrome, greyscale" if req.monochrome else "color")
+        return f"{LORA_TRIGGER}, " + ", ".join(p for p in parts if p)
     st = re.sub(r"[()]", "", (req.style_tags or "").strip().strip(","))
     if st:
         # 画風の言葉は内容のあとに置く（前に置いて強めると、内容より画風が勝ってしまう）
         parts.append(f"({st}){STYLE_WEIGHT}" if MODELS.compel is not None and STYLE_WEIGHT != 1.0 else st)
     if req.monochrome:
         parts.append(MONO_TAGS)
-    parts.append(QUALITY)
+    parts.append(quality_tags())
     body = ", ".join(p for p in parts if p)
-    if req.lora_id:
-        body = f"{LORA_TRIGGER}, " + body
     return body
 
 
@@ -1855,7 +1942,7 @@ def panel_args(req: PanelReq):
 
 def draw_panel(req: PanelReq, tr: Optional[Tracker] = None) -> Dict[str, Any]:
     """GPU_LOCK を持った状態で呼ぶ。"""
-    if req.lora_id and req.lora_id not in LORAS:
+    if req.lora_id and (req.lora_id not in LORAS or (not MOCK and req.lora_id not in MODELS.adapters)):
         if tr:
             tr.update(0, "ドライブから画風を読み出しています")
         ensure_lora(req.lora_id)
@@ -1954,6 +2041,44 @@ def tags_job(req: TagsReq):
     return {"job_id": job["id"]}
 
 
+class ModelReq(BaseModel):
+    key: str
+
+
+@app.post("/model")
+def switch_model(req: ModelReq):
+    """もとの画像モデルを切り替える（初回はダウンロードに数分かかる）。"""
+    require_ready()
+    if req.key not in SD_MODELS:
+        raise HTTPException(400, "そのモデルは選べません")
+    job = new_job("model")
+
+    def fn(job):
+        global SD_KEY, SD_ID
+        tr = job_tracker(job)
+        job["_tracker"] = tr
+        if req.key == SD_KEY:
+            tr.close("完了")
+            return {"sd_key": SD_KEY}
+        for k, sec in (("dl", 2), ("load_sd", sp("load_sd")), ("load_ipa", sp("load_ipa")), ("to_gpu", sp("to_gpu"))):
+            tr.add(k, sec)
+        if MOCK:
+            for k in ("dl", "load_sd", "load_ipa", "to_gpu"):
+                tr.stage(k, {"dl": "モデルをダウンロード中", "load_sd": "画像モデルを読み込み中",
+                             "load_ipa": "画風参照モデルを読み込み中", "to_gpu": "GPUに載せています"}[k])
+                mock_sleep(0.3, tr, 2)
+            SD_KEY, SD_ID = req.key, SD_MODELS[req.key]["id"]
+            MODELS.adapters = set()
+        else:
+            MODELS.switch_sd(req.key, tr)
+        log(f"画像モデルを {SD_MODELS[SD_KEY]['name']} にしました")
+        tr.close("完了")
+        return {"sd_key": SD_KEY}
+
+    run_job(job, fn)
+    return {"job_id": job["id"]}
+
+
 @app.post("/panel_job")
 def panel_job(req: PanelReq):
     """1コマ描く（ジョブとして受け付け、進み具合を /job/{id} で返す）。"""
@@ -2046,6 +2171,10 @@ def save_lora_to_drive(lid: str, meta: Dict[str, Any]) -> bool:
 def ensure_lora(lid: str):
     """まだ読み込んでいない画風をドライブから読み込む（GPU_LOCK を持った状態で呼ぶ）。"""
     if lid in LORAS and (MOCK or lid in MODELS.adapters):
+        return
+    local0 = os.path.join(LORA_DIR, f"{lid}.safetensors")
+    if lid in LORAS and os.path.exists(local0):  # モデルを切り替えた後など：手元のファイルから付け直す
+        MODELS.load_lora_file(lid, local0)
         return
     meta = lora_saved_meta(lid)
     if not meta:
@@ -2373,21 +2502,21 @@ def lora_train(req: LoraReq):
             MODELS.train_lora(lid, data, steps, tr, check_cancel)
             tr.stage("save", "学習した画風で試しに1コマ描いています")
             ex = next((s for s in samples if s["kind"] == "upper"), samples[0])
-            prompt = f"{LORA_TRIGGER}, {ex['tags']}, " + (MONO_TAGS if is_mono(crop_of(ex['box'])) else "") + f", {QUALITY}"
+            prompt = f"{LORA_TRIGGER}, {ex['tags']}, " + ("monochrome, greyscale" if is_mono(crop_of(ex['box'])) else "color")
             sample_img = MODELS.generate(prompt, BASE_NEG, 832, 1216, 1234, STATE["default_steps"], 5.0,
                                          None, "style", 0.0, None, lora_id=lid, lora_scale=1.0)
             if not large:
                 tr.stage("reload", "言語モデルを戻しています")
                 MODELS.reload_llm()
         name = (req.name or "").strip()[:40] or time.strftime("%m/%d %H:%M の画風", time.localtime(time.time() + 9 * 3600))
-        meta = {"id": lid, "name": name, "trigger": LORA_TRIGGER, "created": time.time(), "steps": steps,
+        meta = {"id": lid, "name": name, "trigger": LORA_TRIGGER, "created": time.time(), "steps": steps, "base": SD_KEY,
                 "samples": len(samples), "pages": n_pages, "panels": len(boxes), "counts": counts,
                 "thumbs": thumbs, "sample": image_to_b64(shrink(sample_img, 384), "JPEG", 82)}
         saved = save_lora_to_drive(lid, meta)
         LORAS[lid] = {k: v for k, v in meta.items() if k not in ("thumbs", "sample")}
         LORAS[lid]["file"] = os.path.join(LORA_DIR, f"{lid}.safetensors")
         tr.close("完了")
-        return {"lora_id": lid, "name": name, "trigger": LORA_TRIGGER, "steps": steps, "samples": len(samples),
+        return {"lora_id": lid, "name": name, "trigger": LORA_TRIGGER, "steps": steps, "base": SD_KEY, "samples": len(samples),
                 "pages": n_pages, "panels": len(boxes), "counts": counts, "thumbs": thumbs, "saved": saved,
                 "sample": image_to_b64(shrink(sample_img, 768), "JPEG", 88)}
 
