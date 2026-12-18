@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
@@ -350,8 +350,18 @@ def b64_to_bytes(data: str) -> bytes:
     return raw
 
 
+_PAGE_CACHE: Dict[tuple, Image.Image] = {}
+
+
 def ref_image(rid: str, idx: int) -> Image.Image:
-    return Image.open(io.BytesIO(REFS[rid]["jpegs"][idx])).convert("RGB")
+    key = (rid, idx)
+    im = _PAGE_CACHE.get(key)
+    if im is None:
+        im = Image.open(io.BytesIO(REFS[rid]["jpegs"][idx])).convert("RGB")
+        if len(_PAGE_CACHE) >= 6:  # 直近の数ページだけ覚えておく（同じページから何枚も切るため）
+            _PAGE_CACHE.pop(next(iter(_PAGE_CACHE)))
+        _PAGE_CACHE[key] = im
+    return im.copy()
 
 
 def new_ref(jpegs: Optional[List[bytes]] = None, names: Optional[List[str]] = None) -> str:
@@ -872,7 +882,7 @@ class Models:
         with torch.no_grad():
             for i, d in enumerate(data):
                 bw, bh = d["bucket"]
-                im = fit_crop(d.pop("img").convert("RGB"), bw, bh)
+                im = fit_crop(d["img"].convert("RGB"), bw, bh)
                 x = torch.from_numpy(np.asarray(im, dtype=np.float32) / 127.5 - 1.0)
                 x = x.permute(2, 0, 1)[None].to(dev, vae.dtype)
                 lat = vae.encode(x).latent_dist.sample() * vae.config.scaling_factor
@@ -902,6 +912,11 @@ class Models:
         unet.encoder_hid_proj = None
         unet.set_attn_processor(AttnProcessor2_0())
         unet.requires_grad_(False)
+        # 前に「画風を使わない」で描いていると LoRA 全体が切ってあり、新しい LoRA も学習されずに止まる
+        try:
+            unet.enable_adapters()
+        except Exception:
+            pass
         # 注意（何を描くか）の層に加えて、線やトーンの質感を担う層（ff）にも覚えさせる
         unet.add_adapter(LoraConfig(r=16, lora_alpha=16, init_lora_weights="gaussian",
                                     target_modules=["to_k", "to_q", "to_v", "to_out.0",
@@ -2203,6 +2218,82 @@ LORA_CAPTION_PROMPT = """添付の{n}枚は、漫画のページから切り出�
 出力はJSONのみ：{{"items": [{{"i": 1, "kind": "upper", "tags": "1girl, long hair, ..."}}]}}"""
 
 
+# アニメ・漫画の顔を見つける小さな検出器（nagadomi/lbpcascade_animeface、MITライセンス）
+ANIMEFACE_URL = "https://raw.githubusercontent.com/nagadomi/lbpcascade_animeface/master/lbpcascade_animeface.xml"
+_FACE_DET: Any = None
+
+
+def face_detector():
+    global _FACE_DET
+    if _FACE_DET is None:
+        try:
+            import cv2
+            import tempfile
+            import urllib.request
+            path = os.path.join(tempfile.gettempdir(), "lbpcascade_animeface.xml")
+            if not os.path.exists(path):
+                urllib.request.urlretrieve(ANIMEFACE_URL, path + ".part")
+                os.replace(path + ".part", path)
+            det = cv2.CascadeClassifier(path)
+            if det.empty():
+                raise RuntimeError("検出器のファイルを読めません")
+            _FACE_DET = det
+        except Exception as e:
+            log(f"顔の検出器を使えないので、コマ全体だけで学習します: {e}")
+            _FACE_DET = False
+    return _FACE_DET or None
+
+
+def find_faces(img: Image.Image) -> List[tuple]:
+    """ページの中の顔の枠（元画像の座標）を返す。"""
+    det = face_detector()
+    if det is None:
+        return []
+    import cv2
+    import numpy as np
+    W, H = img.size
+    s = min(1.0, 1400 / max(W, H))
+    g = img.convert("L")
+    if s < 1:
+        g = g.resize((max(1, int(W * s)), max(1, int(H * s))), Image.BILINEAR)
+    a = cv2.equalizeHist(np.asarray(g, dtype=np.uint8))
+    m = max(24, int(min(a.shape) * 0.04))
+    found = det.detectMultiScale(a, scaleFactor=1.08, minNeighbors=4, minSize=(m, m))
+    return [(x / s, y / s, (x + w) / s, (y + h) / s) for (x, y, w, h) in (found if len(found) else [])]
+
+
+def _clip_box(box, lim):
+    x0, y0, x1, y1 = box
+    L0, T0, R0, B0 = lim
+    return (max(L0, x0), max(T0, y0), min(R0, x1), min(B0, y1))
+
+
+def face_boxes(page: Image.Image, panels: List[tuple]) -> List[tuple]:
+    """顔のまわり（髪・首まで）と、顔から下の上半身の枠を作る。コマからはみ出さないようにする。
+    返り値は (種類の見込み, 枠) のリスト。"""
+    W, H = page.size
+    out = []
+    for f in find_faces(page):
+        x0, y0, x1, y1 = f
+        fw = x1 - x0
+        if fw < 56:  # 小さすぎる顔は学習に使えない
+            continue
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        lim = next((p for p in panels if p[0] <= cx <= p[2] and p[1] <= cy <= p[3]), (0, 0, W, H))
+        # 顔のアップ：顔の幅の約2.3倍の正方形（少し下寄せ）
+        side = fw * 2.3
+        fb = _clip_box((cx - side / 2, cy - side * 0.45, cx + side / 2, cy + side * 0.55), lim)
+        if min(fb[2] - fb[0], fb[3] - fb[1]) >= 140:
+            out.append(("face", tuple(int(v) for v in fb)))
+        # 上半身：顔の幅の約4.2倍×5.5倍（コマが十分大きいときだけ）
+        ub = _clip_box((cx - fw * 2.1, y0 - fw * 0.7, cx + fw * 2.1, y0 + fw * 4.8), lim)
+        ua = (ub[2] - ub[0]) * (ub[3] - ub[1])
+        la = (lim[2] - lim[0]) * (lim[3] - lim[1])
+        if ub[3] - ub[1] > fw * 3.2 and ua < la * 0.6:
+            out.append(("upper", tuple(int(v) for v in ub)))
+    return out
+
+
 def find_panels(img: Image.Image) -> List[tuple]:
     """ページの白い余白（コマの間）で縦横に切り分けて、コマの枠を返す（元画像の座標）。"""
     import numpy as np
@@ -2311,8 +2402,8 @@ def fit_crop(img: Image.Image, bw: int, bh: int) -> Image.Image:
 
 
 def choose_samples(items: List[Dict[str, Any]], k: int) -> List[Dict[str, Any]]:
-    """顔3・上半身4・全身3 くらいの割合に、背景を1割ほど混ぜて選ぶ。"""
-    want = {"face": 0.27, "upper": 0.36, "full": 0.27, "scene": 0.10}
+    """顔を多めに（顔3.5・上半身3・全身2.5）、背景を1割ほど混ぜて選ぶ。"""
+    want = {"face": 0.35, "upper": 0.30, "full": 0.25, "scene": 0.10}
     pools = {kd: [it for it in items if it["kind"] == kd] for kd in want}
     for p in pools.values():
         random.Random(7).shuffle(p)
@@ -2320,7 +2411,7 @@ def choose_samples(items: List[Dict[str, Any]], k: int) -> List[Dict[str, Any]]:
     for kd, r in want.items():
         chosen += pools[kd][:int(round(k * r))]
     # 足りない分は残りの人物のコマで埋める
-    rest = [it for kd in ("upper", "full", "face", "scene") for it in pools[kd] if it not in chosen]
+    rest = [it for kd in ("face", "upper", "full", "scene") for it in pools[kd] if it not in chosen]
     chosen += rest[:max(0, k - len(chosen))]
     return chosen[:k]
 
@@ -2354,17 +2445,32 @@ def lora_train(req: LoraReq):
             raise HTTPException(409, "画風の学習はすでに進んでいます")
     large = (STATE["profile"] == "large") or MOCK
     cap_side = 1024 if large else 832
-    n_cap = 120 if large else 80  # 説明を付ける候補の数
+    # 説明を付ける候補の数（コマ全体・顔のアップ・顔から切った上半身）
+    cap_n = {"panel": 110, "face": 130, "upper": 60} if large else {"panel": 70, "face": 80, "upper": 40}
+    n_cap = sum(cap_n.values())
     per = 6 if large else 4
-    k = req.max_samples or (100 if large else 70)
+    k = req.max_samples or (160 if large else 110)
+    lim_panels, lim_faces = (1500, 2500) if large else (900, 1200)
     job = new_job("lora")
     lid = "s" + uuid.uuid4().hex[:8]
 
     def fn(job):
+        try:
+            return fn_inner(job)
+        except Exception as e:
+            msg = str(e)
+            if "止めました" in msg or "少なすぎます" in msg:
+                raise
+            stage = (job.get("message") or "").split("（")[0]
+            if "out of memory" in msg.lower():
+                raise RuntimeError(f"「{stage}」の途中で、GPUのメモリが足りなくなりました。Colabを起動し直してもう一度試してください")
+            raise RuntimeError(f"「{stage}」の途中で止まりました（{type(e).__name__}: {msg[:200]}）")
+
+    def fn_inner(job):
         tr = job_tracker(job)
         job["_tracker"] = tr
-        est_crops = n_pages * 5
-        steps0 = req.steps or (1200 if large else 800)
+        est_crops = n_pages * 7
+        steps0 = req.steps or (1800 if large else 1100)
         pri = lora_prior(STATE["profile"] or "small", est_crops, n_cap, steps0, per)
         for key in ("crop", "caption", "prep", "train", "save"):
             tr.add(key, pri[key])
@@ -2377,58 +2483,81 @@ def lora_train(req: LoraReq):
 
         # 1) コマを切り出す
         tr.stage("crop", f"ページ {n_pages}枚からコマを切り出しています")
-        boxes = []
+        boxes = []  # コマ全体
+        fboxes = {"face": [], "upper": []}  # 顔のまわり・顔から下の上半身
         for pi in range(n_pages):
             page = ref_image(rid, pi)
-            for b in find_panels(page):
+            panels = find_panels(page)
+            for b in panels:
                 boxes.append((pi, b))
+            if not MOCK:
+                for kd, b in face_boxes(page, panels):
+                    fboxes[kd].append((pi, b))
             if pi % 4 == 0:
-                tr.update(0.5 * (pi + 1) / n_pages, f"コマを切り出しています（{pi + 1}/{n_pages}ページ・{len(boxes)}コマ）")
+                tr.update(0.45 * (pi + 1) / n_pages, f"コマと顔を切り出しています（{pi + 1}/{n_pages}ページ・"
+                          f"{len(boxes)}コマ・顔{len(fboxes['face'])}）")
             check_cancel()
-        if len(boxes) > 1500:  # 多すぎるときは全体から均等に
-            boxes = [boxes[i] for i in even_pick(len(boxes), 1500)]
+        if MOCK:  # 模擬：コマの左上を顔として扱う
+            fboxes["face"] = [(pi, (b[0], b[1], b[0] + (b[2] - b[0]) // 2, b[1] + (b[3] - b[1]) // 2)) for pi, b in boxes]
+            fboxes["upper"] = boxes[::3]
+        log(f"LoRA: {n_pages}ページ → {len(boxes)}コマ・顔{len(fboxes['face'])}・上半身{len(fboxes['upper'])}")
+        n_found_faces = len(fboxes["face"])
+        pools = {"panel": boxes, "face": fboxes["face"], "upper": fboxes["upper"]}
+        lims = {"panel": lim_panels, "face": lim_faces, "upper": lim_faces // 2}
+        for key in pools:  # 多すぎるときは全体から均等に
+            if len(pools[key]) > lims[key]:
+                pools[key] = [pools[key][i] for i in even_pick(len(pools[key]), lims[key])]
 
         def crop_of(item):
             pi, (x0, y0, x1, y1) = item
             return ref_image(rid, pi).crop((x0, y0, x1, y1))
 
-        # 似たコマを除き、いろいろなコマを候補に残す
-        tr.update(0.5, f"{len(boxes)}コマから、似たものを除いています")
+        # 似たもの（同じ絵の使い回しなど）を除き、いろいろな絵を候補に残す
+        total_n = sum(len(v) for v in pools.values())
+        tr.update(0.45, f"{total_n}枚から、似たものを除いています")
+        cand = []  # (枠, 種類の見込み)
+        done_n = 0
         if MOCK:
-            mock_sleep(len(boxes) * sp("enc") * 0.5, None)
-            cand = [boxes[i] for i in even_pick(len(boxes), n_cap)]
+            mock_sleep(total_n * sp("enc") * 0.5, None)
+            for key, items_ in pools.items():
+                cand += [(items_[i], key) for i in even_pick(len(items_), cap_n[key])]
         else:
             import torch
             MODELS.use_sd()
-            feats = []
-            for s in range(0, len(boxes), 24):
-                imgs = [crop_of(b) for b in boxes[s:s + 24]]
-                feats.append(MODELS.image_feats(imgs))
-                tr.update(0.5 + 0.5 * min(1, (s + 24) / len(boxes)))
-                check_cancel()
-            f = torch.cat(feats)
-            keep = []
-            for i in range(f.shape[0]):  # ほぼ同じコマ（同じ絵の使い回しなど）を除く
-                if keep and float((f[keep] @ f[i]).max()) > 0.96:
+            for key, items_ in pools.items():
+                if not items_:
                     continue
-                keep.append(i)
-            sub = f[keep]
-            pick = farthest_points(sub, n_cap)
-            cand = [boxes[keep[i]] for i in sorted(pick)]
-        log(f"LoRA: {n_pages}ページ → {len(boxes)}コマ → 候補 {len(cand)}コマ")
+                feats = []
+                for s in range(0, len(items_), 24):
+                    imgs = [crop_of(b) for b in items_[s:s + 24]]
+                    feats.append(MODELS.image_feats(imgs))
+                    done_n += len(imgs)
+                    tr.update(0.45 + 0.55 * min(1, done_n / max(1, total_n)))
+                    check_cancel()
+                f = torch.cat(feats)
+                keep = []
+                for i in range(f.shape[0]):
+                    if keep and float((f[keep] @ f[i]).max()) > (0.965 if key == "face" else 0.96):
+                        continue
+                    keep.append(i)
+                pick = farthest_points(f[keep], cap_n[key])
+                cand += [(items_[keep[i]], key) for i in sorted(pick)]
+        log(f"LoRA: 候補 {len(cand)}枚（" + "・".join(f"{k_}{sum(1 for _, h in cand if h == k_)}" for k_ in cap_n) + "）")
 
         # 2) 人物の写り方を見分けて説明を付ける
         tr.set_prior("caption", lora_prior(STATE["profile"] or "small", 0, len(cand), steps0, per)["caption"])
         tr.stage("caption", f"{len(cand)}コマの人物の写り方（顔・上半身・全身）を見分けています")
         items = []
-        groups = [cand[i:i + per] for i in range(0, len(cand), per)]
+        groups = [[b for b, _ in cand[i:i + per]] for i in range(0, len(cand), per)]
+        hints = [h for _, h in cand]
         for gi, grp in enumerate(groups):
             check_cancel()
             done_n = gi * per
             if MOCK:
                 mock_sleep(per * sp("img_read") * 0.5 + 45 * per / sp("tok"), None)
                 rnd = random.Random(gi)
-                res = {"items": [{"i": j + 1, "kind": rnd.choice(["face", "upper", "upper", "full", "scene", "text"]),
+                res = {"items": [{"i": j + 1, "kind": ("face" if hints[gi * per + j] == "face" and rnd.random() < 0.85 else
+                                                      rnd.choice(["face", "upper", "upper", "full", "scene", "text"])),
                                   "tags": "1girl, short hair, school uniform, smile"} for j in range(len(grp))]}
             else:
                 imgs = [crop_of(b) for b in grp]
@@ -2452,6 +2581,8 @@ def lora_train(req: LoraReq):
                 kind = str(it.get("kind", "")).strip().lower()
                 if kind not in ("face", "upper", "full", "scene"):
                     continue
+                if hints[gi * per + j] != "panel" and kind == "scene":
+                    continue  # 顔ではなかった（見間違い）
                 tags = re.sub(r"\s+", " ", str(it.get("tags", ""))).strip(" ,")
                 items.append({"box": b, "kind": kind, "tags": tags})
             tr.update(min(1.0, (gi + 1) / len(groups)),
@@ -2463,16 +2594,16 @@ def lora_train(req: LoraReq):
         if req.steps:
             steps = req.steps
         elif large:
-            steps = int(max(800, min(1500, len(samples) * 12)))
+            steps = int(max(800, min(2000, len(samples) * 12)))
         else:
-            steps = int(max(600, min(1000, len(samples) * 10)))
+            steps = int(max(600, min(1300, len(samples) * 10)))
         tr.set_prior("train", steps * sp("lora_step"))
         thumbs = []
         for kd, m in (("face", 4), ("upper", 4), ("full", 4), ("scene", 2)):
             for s in [s for s in samples if s["kind"] == kd][:m]:
                 thumbs.append({"kind": kd, "image": thumb_b64(crop_of(s["box"]))})
         job["partial"] = {"counts": counts, "thumbs": thumbs, "samples": len(samples), "pages": n_pages,
-                          "panels": len(boxes)}
+                          "panels": len(boxes), "faces_found": n_found_faces}
 
         # 3) 学習の準備（絵と説明を数値にしておく）
         tr.stage("prep", f"学習の準備をしています（{len(samples)}コマ）")
@@ -2499,7 +2630,17 @@ def lora_train(req: LoraReq):
             with open(os.path.join(LORA_DIR, f"{lid}.safetensors"), "wb") as f:
                 f.write(b"mock")
         else:
-            MODELS.train_lora(lid, data, steps, tr, check_cancel)
+            try:
+                MODELS.train_lora(lid, data, steps, tr, check_cancel)
+            except Exception as e:
+                if "out of memory" not in str(e).lower():
+                    raise
+                # GPUのメモリが足りなかったら、絵を小さくしてもう一度
+                log("GPUのメモリが足りないので、絵を小さくして学習し直します")
+                MODELS._empty()
+                for d in data:
+                    d["bucket"] = lora_bucket(d["size"][0], d["size"][1], 704)
+                MODELS.train_lora(lid, data, steps, tr, check_cancel)
             tr.stage("save", "学習した画風で試しに1コマ描いています")
             ex = next((s for s in samples if s["kind"] == "upper"), samples[0])
             prompt = f"{LORA_TRIGGER}, {ex['tags']}, " + ("monochrome, greyscale" if is_mono(crop_of(ex['box'])) else "color")
@@ -2511,18 +2652,19 @@ def lora_train(req: LoraReq):
         name = (req.name or "").strip()[:40] or time.strftime("%m/%d %H:%M の画風", time.localtime(time.time() + 9 * 3600))
         meta = {"id": lid, "name": name, "trigger": LORA_TRIGGER, "created": time.time(), "steps": steps, "base": SD_KEY,
                 "samples": len(samples), "pages": n_pages, "panels": len(boxes), "counts": counts,
-                "thumbs": thumbs, "sample": image_to_b64(shrink(sample_img, 384), "JPEG", 82)}
+                "faces_found": n_found_faces, "thumbs": thumbs, "sample": image_to_b64(shrink(sample_img, 384), "JPEG", 82)}
         saved = save_lora_to_drive(lid, meta)
         LORAS[lid] = {k: v for k, v in meta.items() if k not in ("thumbs", "sample")}
         LORAS[lid]["file"] = os.path.join(LORA_DIR, f"{lid}.safetensors")
         tr.close("完了")
         return {"lora_id": lid, "name": name, "trigger": LORA_TRIGGER, "steps": steps, "base": SD_KEY, "samples": len(samples),
-                "pages": n_pages, "panels": len(boxes), "counts": counts, "thumbs": thumbs, "saved": saved,
+                "pages": n_pages, "panels": len(boxes), "counts": counts, "faces_found": n_found_faces,
+                "thumbs": thumbs, "saved": saved,
                 "sample": image_to_b64(shrink(sample_img, 768), "JPEG", 88)}
 
     run_job(job, fn)
-    total = sum(lora_prior(STATE["profile"] or "small", n_pages * 5, n_cap,
-                           (1200 if large else 800), per).values())
+    total = sum(lora_prior(STATE["profile"] or "small", n_pages * 7, n_cap,
+                           (1800 if large else 1100), per).values())
     return {"job_id": job["id"], "estimate": round(total + (0 if large else sp("load_llm")), 1)}
 
 

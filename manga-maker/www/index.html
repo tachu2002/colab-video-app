@@ -283,7 +283,7 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
 
   <div class="card" id="loraCard">
     <h2><span class="n">★</span>画風を覚えさせる（学習）</h2>
-    <p class="hint">参考画像の漫画からコマを自動で切り出し（顔のアップ・上半身・全身・背景）、その画風と体つきをColabに覚えさせます。カラーページもそのまま使います。かかる時間はL4で約30分、T4で約1時間です。学習した画風はあなたのGoogleドライブ（MangaMaker/lora）に保存し、次からは学習せずに一覧から選んで使えます。</p>
+    <p class="hint">参考画像の漫画からコマと顔を自動で切り出し（顔のアップ・上半身・全身・背景）、その画風と顔立ち・体つきをColabに覚えさせます。顔は多めに集めます。カラーページもそのまま使います。かかる時間はL4で約50分、T4で約1時間半です。学習した画風はあなたのGoogleドライブ（MangaMaker/lora）に保存し、次からは学習せずに一覧から選んで使えます。</p>
     <label class="f">名前（任意）</label>
     <input type="text" id="loraName" maxlength="40" placeholder="例：〇〇の画風">
     <button class="btn block" id="btnLora" style="margin-top:10px">画風を学習する</button>
@@ -1117,7 +1117,7 @@ function renderLora() {
     return;
   }
   const changed = L.refsSig && L.refsSig !== refsSig();
-  box.innerHTML = `<div class="result"><b>✓ ${esc(L.name || "学習済みの画風")}</b>（${L.samples}コマで学習・${L.pages}ページから${L.panels}コマを切り出し）${loraCountsHtml(L.counts || {})}
+  box.innerHTML = `<div class="result"><b>✓ ${esc(L.name || "学習済みの画風")}</b>（${L.samples}枚で学習・${L.pages}ページから${L.panels}コマ${L.faces_found != null ? `と顔${L.faces_found}個` : ""}を切り出し）${loraCountsHtml(L.counts || {})}
     ${changed ? `<div class="mini" style="margin-top:6px">参考画像を入れ替えました。新しい画風にするには学習し直してください。</div>` : ""}
     ${L.base && server.ok && server.info && server.info.sd_key && L.base !== server.info.sd_key ? `<div class="mini" style="margin-top:6px;color:var(--warn,#e8b04a)">この画風は「${esc(sdName(L.base))}」で学習しました。今のモデル（${esc(sdName(server.info.sd_key))}）で学習し直すと、絵柄が安定します。</div>` : ""}
     ${loraThumbsHtml(L.thumbs)}
@@ -1128,7 +1128,7 @@ function renderLora() {
 function renderLoraPartial(part) {
   if (!part || $("#loraResult").dataset.partial === String(part.samples)) return;
   $("#loraResult").dataset.partial = String(part.samples);
-  $("#loraResult").innerHTML = `<div class="result" style="background:var(--panel2);border-color:var(--line)"><b>切り出したコマ</b>（${part.pages}ページ → ${part.panels}コマ → 学習に${part.samples}コマ）${loraCountsHtml(part.counts || {})}${loraThumbsHtml(part.thumbs)}</div>`;
+  $("#loraResult").innerHTML = `<div class="result" style="background:var(--panel2);border-color:var(--line)"><b>切り出したコマ</b>（${part.pages}ページ → ${part.panels}コマ${part.faces_found != null ? `・顔${part.faces_found}個` : ""} → 学習に${part.samples}枚）${loraCountsHtml(part.counts || {})}${loraThumbsHtml(part.thumbs)}</div>`;
 }
 async function trainLora() {
   if (loraJob) return;
@@ -1136,7 +1136,7 @@ async function trainLora() {
   if (!server.ok) { toast("先に Colab とつないでください", "ng"); showView("conn"); return; }
   if (generating) { toast("コマを描き終えてから学習してください", "ng"); return; }
   if (sdSwitching) { toast("画像モデルを切り替え中です。終わってから学習してください", "ng"); return; }
-  const gpu = (server.info && server.info.profile) === "small" ? "T4なので約1時間" : "L4なら約30分、T4なら約1時間";
+  const gpu = (server.info && server.info.profile) === "small" ? "T4なので約1時間半" : "L4なら約50分、T4なら約1時間半";
   if (!(await confirmModal(`参考画像 ${P.refs.length}枚から画風を学習します。<br><span class="mini">${gpu}かかります。そのあいだはコマを描けません。アプリを閉じても学習は続き、開き直すと続きの様子が見られます。</span>`, "学習する"))) return;
   const btn = $("#btnLora"); btn.disabled = true; keepAwake(true);
   $("#loraResult").innerHTML = ""; delete $("#loraResult").dataset.partial;
@@ -1197,7 +1197,7 @@ async function switchModel(key) {
   } finally { sdSwitching = false; renderSd(); renderLora(); renderLoraSaved(); }
 }
 function finishLora(res) {
-  P.lora = { id: res.lora_id, name: res.name || "", samples: res.samples, pages: res.pages, panels: res.panels, steps: res.steps,
+  P.lora = { id: res.lora_id, name: res.name || "", samples: res.samples, pages: res.pages, panels: res.panels, faces_found: res.faces_found, steps: res.steps,
     counts: res.counts, thumbs: (res.thumbs || []).map(t => ({ kind: t.kind, url: t.image })), sample: res.sample,
     refsSig: refsSig(), at: Date.now(), base: res.base };
   P.useLora = true; delete $("#loraResult").dataset.partial; saveSoon(); renderLora();
@@ -1253,7 +1253,7 @@ async function pickLora(m, btn) {
   try {
     const r = await http("/lora/load", { lora_id: m.id }, 30000);
     const res = await waitJob(r.job_id, jobToProg(pr), 800);
-    P.lora = { id: m.id, name: res.name || m.name || "", samples: res.samples, pages: res.pages, panels: res.panels, steps: res.steps,
+    P.lora = { id: m.id, name: res.name || m.name || "", samples: res.samples, pages: res.pages, panels: res.panels, faces_found: res.faces_found, steps: res.steps,
       counts: res.counts || {}, thumbs: (res.thumbs || []).map(t => ({ kind: t.kind, url: t.image })), sample: res.sample || m.sample,
       at: Date.now(), fromDrive: true, base: res.base || m.base };
     P.useLora = true; saveSoon(); pr.done("読み出しました"); renderLora(); renderLoraSaved();
