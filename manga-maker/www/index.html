@@ -290,8 +290,12 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
     <button class="btn block ghost" id="btnLoraStop" style="display:none;margin-top:8px">学習を止める</button>
     <div id="loraProg"></div>
     <div id="loraResult"></div>
-    <div id="loraSavedBox" style="display:none">
-      <label class="f">ドライブに保存した画風</label>
+    <div id="loraSavedBox">
+      <div class="row" style="justify-content:space-between;align-items:flex-end">
+        <label class="f">ドライブに保存した画風</label>
+        <button class="btn small ghost" id="btnLoraReload">読み直す</button>
+      </div>
+      <p class="hint" id="loraSavedNote"></p>
       <div id="loraSaved"></div>
     </div>
     <div id="loraUse" style="display:none">
@@ -300,9 +304,9 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
         <button class="chip" data-lora="1">使う</button>
         <button class="chip" data-lora="0">使わない</button>
       </div>
-      <label class="f">学習した画風の効き具合 <b id="loraScaleVal">0.90</b></label>
-      <input type="range" class="slider" id="loraScale" min="0.3" max="1.3" step="0.05" value="0.9">
-      <p class="hint" style="margin-top:4px">学習した画風を使うときは、下の「参考画像の効き具合」を0.5前後に下げると絵が崩れにくくなります。</p>
+      <label class="f">学習した画風の効き具合 <b id="loraScaleVal">0.75</b></label>
+      <input type="range" class="slider" id="loraScale" min="0.3" max="1.3" step="0.05" value="0.75">
+      <p class="hint" style="margin-top:4px">学習した画風を使うときは、参考画像は軽く添えるだけになります。あらすじどおりにならず、学習した漫画の場面ばかり出るときは左へ。</p>
     </div>
   </div>
 
@@ -342,7 +346,10 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
     </div>
     <label class="f">参考画像の効き具合 <b id="strengthVal">0.8</b></label>
     <input type="range" class="slider" id="strength" min="0.3" max="1.5" step="0.05" value="0.8">
-    <p class="hint" style="margin-top:4px">似ないときは右へ。1.2以上は画風が強く出るぶん、絵が崩れやすくなります。</p>
+    <p class="hint" style="margin-top:4px">似ないときは右へ。上げすぎると、参考画像の場面が写ってあらすじどおりの絵になりにくくなります。</p>
+    <label class="f">お話どおりに描く強さ <b id="cfgVal">6.0</b></label>
+    <input type="range" class="slider" id="cfg" min="4" max="9" step="0.5" value="6">
+    <p class="hint" style="margin-top:4px">絵がコマの内容（あらすじ）と違うときは右へ。画風が薄くなったら左へ。</p>
     <label class="f">色</label>
     <div class="chips" id="colorChips">
       <button class="chip" data-color="auto">参考画像に合わせる</button>
@@ -528,7 +535,7 @@ const DEFAULT_PROJECT = () => ({
   mode: "style", strength: 0.8, color: "auto",
   synopsis: "", synMode: "manual", synHint: "", notes: "", refs: [], refsSig: "", readStory: false,
   analysis: null, storyboard: null, seedBase: Math.floor(Math.random() * 1e9),
-  lora: null, useLora: false, loraScale: 0.9,
+  lora: null, useLora: false, loraScale: 0.75, cfg: 6, v: 2,
 });
 let P = DEFAULT_PROJECT();
 let S = { url: "", demo: false, driveId: "", urlFrom: "" };
@@ -1152,21 +1159,34 @@ function finishLora(res) {
   const ok = document.createElement("div"); ok.style.textAlign = "center";
   ok.innerHTML = `<svg class="check bounce" viewBox="0 0 54 54"><circle cx="27" cy="27" r="24"/><path d="M16 28l7 7 15-16"/></svg>`;
   $("#loraResult").prepend(ok);
-  toast(res.saved === false ? "画風を覚えました。ドライブには保存できなかったので、Colabを止めると消えます" : "画風を覚えました。ドライブにも保存したので、次からは一覧から選べます", res.saved === false ? "" : "ok", 5000);
+  toast(res.saved === undefined ? "画風を覚えました。Colabが古い版なのでドライブには保存されていません。ノートブックを開き直してください"
+    : res.saved === false ? "画風を覚えました。ドライブには保存できなかったので、Colabを止めると消えます"
+    : "画風を覚えました。ドライブにも保存したので、次からは下の一覧から選べます", res.saved ? "ok" : "", 6000);
   $("#loraName").value = "";
   fetchLoraList();
 }
 /** ドライブに保存した画風の一覧 */
 let loraList = [];
+let loraListState = "off";  // off（未接続）/ old（Colabが古い版）/ nodrive / ok / error
 async function fetchLoraList() {
-  if (!server.ok) return;
-  try { const r = await http("/lora", null, 20000); loraList = (r && r.loras) || []; } catch (_) { return; }
+  if (!server.ok) { loraListState = "off"; renderLoraSaved(); return; }
+  try {
+    const r = await http("/lora", null, 20000); loraList = (r && r.loras) || [];
+    loraListState = !r || r.drive === undefined ? "old" : (r.drive ? "ok" : "nodrive");
+  } catch (e) { loraList = []; loraListState = e.status === 404 ? "old" : "error"; }
   renderLoraSaved();
 }
 function fmtDate(sec) { const d = new Date(sec * 1000); return `${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; }
 function renderLoraSaved() {
   const box = $("#loraSaved"); const items = loraList.filter(m => m.saved);
-  $("#loraSavedBox").style.display = items.length ? "" : "none";
+  const note = {
+    off: "Colabとつなぐと、ここに保存した画風が出ます。",
+    old: "Colabのノートブックが古い版のため、ドライブに保存した画風を読めません。「Colabを開く」から開き直して、最初から実行してください。",
+    nodrive: "Colabがドライブにつながっていないため、保存した画風を読めません。ノートブックを最初から実行し、ドライブの許可を出してください。",
+    error: "一覧を読めませんでした。「読み直す」を押してください。",
+    ok: items.length ? "「使う」を押すと、その画風で描きます。" : "まだ保存した画風はありません。上の「画風を学習する」で学習すると、ここに出ます。",
+  }[loraListState] || "";
+  $("#loraSavedNote").textContent = note;
   box.innerHTML = "";
   items.forEach((m, i) => {
     const on = P.lora && !P.lora.lost && P.lora.id === m.id;
@@ -1241,6 +1261,7 @@ function renderMake() {
   $$("#readChips .chip").forEach(c => c.classList.toggle("on", (c.dataset.read === "1") === !!P.readStory));
   $("#readHint").textContent = P.readStory ? "漫画のページを順番に読んで、話・人物・演出もつかみます（「同じ話を別キャラで」「続きを予想」に使います）。枚数が多いと時間がかかります。" : "";
   $("#strength").value = P.strength; $("#strengthVal").textContent = Number(P.strength).toFixed(2);
+  $("#cfg").value = P.cfg || 6; $("#cfgVal").textContent = Number(P.cfg || 6).toFixed(1);
   if (document.activeElement !== $("#synopsis")) $("#synopsis").value = P.synopsis;
   if (document.activeElement !== $("#refNotes")) $("#refNotes").value = P.notes;
   if (document.activeElement !== $("#synHintInput")) $("#synHintInput").value = P.synHint || "";
@@ -1395,6 +1416,7 @@ function panelEditor(pi, ci) {
     </div>
     <details class="acc" style="margin-top:6px"><summary class="mini">絵の指示（英語）・人物・擬音<span class="arrow">▶</span></summary>
       <div class="acc-body">
+        <p class="hint stale-note" data-stale style="display:${needTags(p) ? "" : "none"}">内容を書き換えたので、描くときに英語の指示を作り直します</p>
         <input type="text" data-f="prompt" style="margin-top:6px;font-size:13px" value="${esc(p.prompt)}" placeholder="1girl, smile, classroom">
         <input type="text" data-f="characters" style="margin-top:6px;font-size:13px" value="${esc((p.characters || []).join("、"))}" placeholder="登場人物（、で区切る）">
         <input type="text" data-f="sfx" style="margin-top:6px;font-size:13px" value="${esc(p.sfx)}" placeholder="擬音（ドン など）">
@@ -1407,6 +1429,8 @@ function panelEditor(pi, ci) {
     inp.addEventListener("input", () => {
       const f = inp.dataset.f;
       p[f] = f === "characters" ? inp.value.split(/[、,，]/).map(s => s.trim()).filter(Boolean) : inp.value;
+      if (f === "prompt") p.tag_src = p.shot_ja || "";  // 自分で書いた英語の指示はそのまま使う
+      if (f === "shot_ja") markStale(el, p);
       if (f === "size") renderManga();
       saveSoon(); scheduleMangaRender();
     });
@@ -1473,6 +1497,32 @@ async function drawOne(body, onJob) {
   onJob({ progress: null, eta: est, message: "描いています" });
   return await http("/panel", body, 240000);
 }
+/** コマの日本語の内容と、絵に使う英語の指示がずれているか */
+function needTags(p) {
+  if (!p) return false;
+  const pr = (p.prompt || "").trim();
+  return !pr || /[^\x00-\x7f]/.test(pr) || (p.tag_src != null && p.tag_src !== (p.shot_ja || ""));
+}
+function markStale(el, p) { const n = el.querySelector("[data-stale]"); if (n) n.style.display = needTags(p) ? "" : "none"; }
+/** 書き換えたコマの内容（日本語）から、絵の英語の指示を作り直す */
+async function refreshTags(list, pr) {
+  pr.set(0, null, `${list.length}コマの絵の指示を、内容の説明から作っています`);
+  let r;
+  try {
+    const { job_id } = await http("/tags", {
+      panels: list.map(([, , p]) => ({ shot_ja: p.shot_ja || "", characters: p.characters || [], dialogue: p.dialogue || [], prompt: p.prompt || "" })),
+      synopsis: P.synopsis || "", characters: (P.analysis && P.analysis.characters) || [],
+    }, 60000);
+    r = await waitJob(job_id, j => pr.set(j.progress ?? null, j.eta ?? null, j.message || "絵の指示を作っています"));
+  } catch (e) { if (e.status === 404 || e.status === 405) return; throw e; }
+  (r.tags || []).forEach((t, k) => {
+    const it = list[k]; if (!it || !t) return;
+    const [pi, ci, p] = it; p.prompt = t; p.tag_src = p.shot_ja || "";
+    const el = document.querySelector(`.panel-item[data-key="${pi}-${ci}"]`);
+    if (el) { const inp = el.querySelector('[data-f="prompt"]'); if (inp) inp.value = t; markStale(el, p); }
+  });
+  saveSoon();
+}
 function panelLabel(pi, ci) { return `${pi + 1}${P.storyboard.format === "yonkoma" ? "本目" : "ページ"}・${ci + 1}コマ目`; }
 async function drawPanels(list, force = false) {
   if (generating) { toast("描いている途中です"); return; }
@@ -1495,6 +1545,8 @@ async function drawPanels(list, force = false) {
   };
   updAll(0, null);
   try {
+    const stale = todo.map(([pi, ci]) => [pi, ci, sb.pages[pi] && sb.pages[pi].panels[ci]]).filter(x => needTags(x[2]));
+    if (stale.length) await refreshTags(stale, cur);
     for (const [pi, ci] of todo) {
       if (genAbort) break;
       const p = sb.pages[pi] && sb.pages[pi].panels[ci]; if (!p) { done++; continue; }
@@ -1505,7 +1557,7 @@ async function drawPanels(list, force = false) {
       const body = {
         ref_id: null, prompt: p.prompt || p.shot_ja || "scenery", characters: p.characters || [],
         character_defs: a.characters || [], style_tags: a.style_tags || "", monochrome: isMono(),
-        width: rect.w, height: rect.h, seed, mode: P.mode, strength: Number(P.strength),
+        width: rect.w, height: rect.h, seed, mode: P.mode, strength: Number(P.strength), cfg: Number(P.cfg || 6),
       };
       if (P.useLora && P.lora && !P.lora.lost) { body.lora_id = P.lora.id; body.lora_scale = Number(P.loraScale); }
       const t0 = Date.now(); cur.t0 = t0; cur.endAt = null;
@@ -2104,6 +2156,7 @@ const Demo = {
         characters: recast ? [{ name: "タマ", role: "主人公", gender_tag: "1girl", look_ja: "猫耳の少女", look_tags: "cat ears, 1girl" }, { name: "ポチ", role: "相棒", gender_tag: "1boy", look_ja: "犬耳の少年", look_tags: "dog ears, 1boy" }] : [] };
     });
     if (path === "/plan") return this.job(async j => this.plan(body, j));
+    if (path === "/tags") return this.job(async j => { await this.steps(j, 3, () => "絵の指示を作っています", 0.2); return { tags: (body.panels || []).map(p => "1girl, standing, outdoors, day, smiling, upper body" + ((p.shot_ja || "").includes("雨") ? ", rain" : "")) }; });
     if (path === "/lora/train") {
       const n = this.refs[body.ref_id] || 0;
       return { ...this.job(async j => {
@@ -2206,6 +2259,7 @@ function bind() {
   $("#btnLora").onclick = trainLora;
   $("#btnLoraStop").onclick = stopLora;
   $$("#loraChips .chip").forEach(c => c.onclick = () => { P.useLora = c.dataset.lora === "1"; saveSoon(); renderLora(); });
+  $("#btnLoraReload").onclick = async e => { const b = e.currentTarget; b.disabled = true; await fetchLoraList(); b.disabled = false; toast(loraListState === "ok" ? `保存した画風は${loraList.filter(m => m.saved).length}件です` : $("#loraSavedNote").textContent, loraListState === "ok" ? "ok" : ""); };
   $("#loraScale").oninput = e => { P.loraScale = Number(e.target.value); $("#loraScaleVal").textContent = P.loraScale.toFixed(2); saveSoon(); };
   $$("#readChips .chip").forEach(c => c.onclick = () => { P.readStory = c.dataset.read === "1"; if (P.readStory && P.analysis && !P.analysis.story) P.analysis = null; saveSoon(); renderMake(); });
   $$("#fmtChips .chip").forEach(c => c.onclick = () => {
@@ -2228,6 +2282,7 @@ function bind() {
   });
   $("#synHintInput").oninput = e => { P.synHint = e.target.value; saveSoon(); };
   $("#btnSynopsis").onclick = makeSynopsis;
+  $("#cfg").oninput = e => { P.cfg = Number(e.target.value); $("#cfgVal").textContent = P.cfg.toFixed(1); saveSoon(); };
   $("#strength").oninput = e => { P.strength = Number(e.target.value); $("#strengthVal").textContent = P.strength.toFixed(2); saveSoon(); };
   $("#synopsis").oninput = e => { P.synopsis = e.target.value; saveSoon(); };
   $("#btnPlan").onclick = makePlan;
@@ -2242,7 +2297,7 @@ function bind() {
   bindReader();
   $("#btnNew").onclick = async () => {
     if (!(await confirmModal("今の漫画を消して新しく作りますか？<br><span class='mini'>保存していないページは消えます。</span>", "新しく作る"))) return;
-    const keep = { refs: P.refs, analysis: P.analysis, refsSig: P.refsSig, readStory: P.readStory, mode: P.mode, strength: P.strength, color: P.color, lora: P.lora, useLora: P.useLora, loraScale: P.loraScale };
+    const keep = { refs: P.refs, analysis: P.analysis, refsSig: P.refsSig, readStory: P.readStory, mode: P.mode, strength: P.strength, color: P.color, lora: P.lora, useLora: P.useLora, loraScale: P.loraScale, cfg: P.cfg };
     P = Object.assign(DEFAULT_PROJECT(), keep);
     await DB.clear("img"); IMG.clear(); saveSoon(); renderAll(); showView("make"); toast("新しく作れます（参考画像はそのままです）");
   };
@@ -2264,6 +2319,7 @@ async function migrateRefs() {
 async function init() {
   await DB.open();
   const saved = await DB.get("kv", "project"); if (saved) P = Object.assign(DEFAULT_PROJECT(), saved);
+  if (!(P.v >= 2)) { if (P.loraScale === 0.9) P.loraScale = 0.75; P.cfg = P.cfg || 6; P.v = 2; saveSoon(); }
   const st = await DB.get("kv", "settings"); if (st) S = Object.assign(S, st);
   await migrateRefs().catch(() => {});
   $("#srvUrl").value = S.url || ""; $("#btnDemo").classList.toggle("on", S.demo);

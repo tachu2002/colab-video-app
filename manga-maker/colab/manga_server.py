@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
@@ -54,7 +54,8 @@ BASE_NEG = (
     "multiple views, panels, comic panel border"
 )
 QUALITY = "masterpiece, high score, great score, absurdres"
-STYLE_WEIGHT = 1.2  # 画風タグの重み
+STYLE_WEIGHT = 1.0  # 画風タグの重み（強すぎると、あらすじの内容より画風の言葉が勝つ）
+SCENE_WEIGHT = 1.15  # コマの内容（動作・物・場所）のタグの重み
 MONO_TAGS = "monochrome, greyscale, manga, screentone, lineart, ink"
 
 # 処理時間の目安（実測で置き換わる）。large = L4 など、small = T4 など
@@ -663,11 +664,12 @@ class Models:
         """アプリの「効き具合」(0.3〜1.5) を IP-Adapter の強さに変える。
         Animagine は自分の絵柄が強いので、画風の層には 1.0 を超える強さをかける。"""
         s = float(max(0.0, min(1.5, strength)))
+        # 強くしすぎると参考画像の中身（人物の向きや場面）まで写り、あらすじどおりの絵にならない
         if mode == "style":  # InstantStyle：画風の層だけ（構図・キャラの形は写さない）
-            scale = {"up": {"block_0": [0.0, min(2.0, s * 1.5), 0.0]}}
+            scale = {"up": {"block_0": [0.0, min(1.6, s * 1.25), 0.0]}}
         elif mode == "style_layout":  # 画風＋描き込み（線の密度・トーンの貼り方も寄せる）
-            scale = {"down": {"block_2": [0.0, min(1.5, s * 0.9)]},
-                     "up": {"block_0": [0.0, min(2.0, s * 1.5), 0.0]}}
+            scale = {"down": {"block_2": [0.0, min(1.2, s * 0.7)]},
+                     "up": {"block_0": [0.0, min(1.6, s * 1.25), 0.0]}}
         else:  # "full"：画風＋キャラの見た目も写す
             scale = min(1.3, s * 1.0)
         self.pipe.set_ip_adapter_scale(scale)
@@ -689,6 +691,10 @@ class Models:
             kwargs["callback_on_step_end"] = cb
         if ref_id and ref_id in REFS and strength > 0:
             kwargs["ip_adapter_image_embeds"] = self.ref_embeds(ref_id)
+            if lora_id:
+                # 学習した画風があるときは、画風はそちらに任せる。参考画像は軽く添えるだけにして、
+                # 二重にかかって内容（あらすじ）が負けないようにする
+                mode, strength = "style", strength * 0.45
             self.set_ip_scale(mode, strength)
         else:
             # 参考画像なし：IP-Adapter を無効化（白い画像を強さ0で与える）
@@ -1167,7 +1173,8 @@ PAGE_PROMPT = """あなたはプロの漫画家です。次の{unit}のネーム
 # ルール
 - コマは読む順に並べる。各コマに構図（ロング・アップ・あおりなど）と動きを具体的に。
 - セリフは日本語で短く自然に（1つの吹き出しは25文字以内）。人物ごとの口調を守る。セリフがないコマがあってもよい。
-- "prompt" は画像生成用の英語Danbooruタグ（人物の髪や服などの見た目は書かない。人数、構図、表情、動作、背景、時間帯、カメラアングルを書く）。
+- "shot_ja" には、そのコマに描くもの（誰が・何をしている・何を持っている・どこで・どんな表情・構図）を具体的に書く。あらすじの出来事がきちんと絵で分かるように。
+- "prompt" は shot_ja の内容を、画像生成用の英語Danbooruタグ 10〜25個に直したもの。順番は 人数（1girl, 2boys など）→ 動作・ポーズ（running, eating, hugging など）→ 持ち物・周りの物 → 場所・背景 → 時間帯・天気 → 表情 → 構図（close-up, cowboy shot, full body, from above など）。shot_ja に書いたことは全部タグにする。髪の色・服・画風・品質のタグは書かない。
 - "size" は large / medium / small。見せ場は large。
 - "kind" は speech（会話）/ thought（心の声）/ narration（ナレーション）/ shout（叫び）。
 - "sfx" は擬音（ドン、ザワザワなど。無ければ空文字）。
@@ -1179,12 +1186,88 @@ PAGE_PROMPT = """あなたはプロの漫画家です。次の{unit}のネーム
       "size": "medium",
       "shot_ja": "構図と内容の説明（日本語）",
       "characters": ["登場する人物名"],
-      "prompt": "2girls, upper body, smiling, classroom, afternoon, from side",
+      "prompt": "2girls, sitting, desk, eating, holding sandwich, lunch box, classroom, window, afternoon, sunlight, smiling, open mouth, upper body, from side",
       "dialogue": [{{"speaker": "人物名", "kind": "speech", "text": "セリフ"}}],
       "sfx": ""
     }}
   ]
 }}"""
+
+
+TAGS_PROMPT = """次の漫画のコマを、画像生成AI（Danbooruタグで指示する）で描くための英語タグに直してください。
+
+# 作品のあらすじ
+{synopsis}
+
+# 登場人物（髪や服などの見た目は別に指定するので、タグには書かない）
+{chars}
+
+# コマ（番号：内容 ／ 登場人物 ／ セリフ）
+{items}
+
+# ルール
+- 1コマにつき英語のDanbooruタグを10〜25個、カンマ区切りで。
+- 順番は 人数（1girl, 2boys, no humans など）→ 動作・ポーズ → 持ち物・周りの物 → 場所・背景 → 時間帯・天気 → 表情 → 構図（close-up, upper body, cowboy shot, full body, from above など）。
+- 内容に書いてあることは全部タグにする。セリフから分かる状況（泣いている、怒っている、走っているなど）も入れる。書いていないものは足さない。
+- Danbooruに無いものは短い英語でよい（例: holding ramen bowl, train station platform）。
+- 髪の色・服・画風・白黒・品質のタグは書かない。
+
+次のJSONだけを出力してください（コマの番号順）：
+{{"tags": ["1girl, running, holding bag, street, morning, panicking, full body", "..."]}}"""
+
+_STYLE_WORDS = re.compile(r"^(masterpiece|best quality|high score|great score|absurdres|monochrome|greyscale|"
+                          r"manga|screentone|lineart|ink|comic|sketch|traditional media|anime coloring)$")
+
+
+def clean_tags(text: str) -> str:
+    """英語タグだけ残す（日本語は画像AIが読めない）。重複・品質・白黒タグも除く。"""
+    out = []
+    for t in re.split(r"[,、\n]", text or ""):
+        t = t.strip().strip(".").strip()
+        if not t or re.search(r"[^\x00-\x7f]", t) or _STYLE_WORDS.match(t.lower()):
+            continue
+        if t.lower() not in (x.lower() for x in out):
+            out.append(t)
+    return ", ".join(out[:30])
+
+
+def weak_tags(text: str) -> bool:
+    raw = text or ""
+    return bool(re.search(r"[^\x00-\x7f]", raw)) or len([t for t in clean_tags(raw).split(",") if t.strip()]) < 6
+
+
+def mock_tags(shot_ja: str, n_chars: int) -> str:
+    who = "no humans" if n_chars == 0 else ("1girl" if n_chars == 1 else f"{min(n_chars, 6)}girls")
+    words = {"走": "running", "泣": "crying", "笑": "smiling", "食": "eating", "雨": "rain", "夜": "night",
+             "学校": "school", "教室": "classroom", "海": "ocean", "空": "sky", "怒": "angry", "驚": "surprised"}
+    extra = [v for k, v in words.items() if k in (shot_ja or "")]
+    return ", ".join([who] + extra + ["standing", "outdoors", "day", "looking at viewer", "upper body"])
+
+
+def retag_panels(panels: List[Dict[str, Any]], synopsis: str, chars: str,
+                 on_tokens=None) -> List[str]:
+    """コマの日本語の内容（shot_ja・セリフ）から、画像用の英語タグを作り直す。"""
+    out: List[str] = []
+    for i in range(0, len(panels), 8):
+        chunk = panels[i:i + 8]
+        if MOCK:
+            out += [mock_tags(p.get("shot_ja", ""), len(p.get("characters") or [])) for p in chunk]
+            continue
+        items = []
+        for k, p in enumerate(chunk, 1):
+            dl = " ".join(f"{d.get('speaker', '')}「{d.get('text', '')}」" for d in (p.get("dialogue") or [])
+                          if isinstance(d, dict))
+            items.append(f"{k}：{p.get('shot_ja', '') or '（説明なし）'} ／ "
+                         f"{'、'.join(p.get('characters') or []) or 'なし'} ／ {dl or 'なし'}")
+        data = MODELS.chat_json(TAGS_PROMPT.format(synopsis=synopsis[:600] or "（なし）", chars=chars,
+                                                   items="\n".join(items)),
+                                max_new_tokens=110 * len(chunk) + 60, on_tokens=on_tokens)
+        tags = data.get("tags") if isinstance(data, dict) else None
+        tags = tags if isinstance(tags, list) else []
+        for k, p in enumerate(chunk):
+            t = clean_tags(str(tags[k])) if k < len(tags) else ""
+            out.append(t or clean_tags(p.get("prompt", "")) or "scenery")
+    return out
 
 
 def chars_text(characters: List[Dict[str, Any]]) -> str:
@@ -1266,12 +1349,12 @@ class PanelReq(BaseModel):
     height: int = 1024
     seed: int = -1
     steps: int = 0  # 0 = GPUに合わせて自動（L4: 28、T4: 24）
-    cfg: float = 4.5  # 低めにすると参考画像の効きが相対的に強くなる
+    cfg: float = 6.0  # 高いほどプロンプト（あらすじの内容）どおりに描く。低いと参考画像・画風が勝つ
     mode: str = "style"  # style / style_layout / full
     strength: float = 0.8
     extra_negative: str = ""
     lora_id: Optional[str] = None  # 学習した画風
-    lora_scale: float = 0.9
+    lora_scale: float = 0.75
 
 
 # ---------------------------------------------------------------- エンドポイント
@@ -1622,6 +1705,15 @@ def plan(req: PlanReq):
                 max_new_tokens=350 * n_panels + 200,
                 on_tokens=lambda k: tr.update(min(0.98, k / expect)))
             panels = normalize_panels(data.get("panels") or [], n_panels if yonkoma else None)
+            # 英語タグが足りない・日本語が混じったコマは、内容の説明から作り直す
+            weak = [p for p in panels if weak_tags(p["prompt"])]
+            if weak:
+                tr.update(0.98, f"{i + 1}{unit}目の絵の指示を整えています")
+                for p, t in zip(weak, retag_panels(weak, req.synopsis, chars)):
+                    p["prompt"] = t
+            for p in panels:
+                p["prompt"] = clean_tags(p["prompt"]) or "scenery"
+                p["tag_src"] = p["shot_ja"]
             pages.append({"summary": u.get("summary", ""), "panels": panels})
             prev_summaries.append(f"{i + 1}{unit}目：{u.get('summary', '')}")
         tr.close("完了")
@@ -1683,7 +1775,7 @@ def mock_plan(req: PlanReq, yonkoma: bool, n_units: int, tr: Tracker) -> Dict[st
             panels.append({
                 "size": "large" if (not yonkoma and j == 0 and i % 2 == 0) else "medium",
                 "shot_ja": f"{s}（デモの構図）", "characters": names[:1],
-                "prompt": "1girl, upper body, classroom",
+                "prompt": "1girl, upper body, classroom", "tag_src": f"{s}（デモの構図）",
                 "dialogue": [{"speaker": names[0], "kind": ["speech", "thought", "shout", "narration"][j % 4],
                               "text": s[:24] or "……"}],
                 "sfx": "ドン" if j == n - 1 else ""})
@@ -1730,20 +1822,21 @@ def build_prompt(req: PanelReq) -> str:
             if c.get("look_tags"):
                 appear.append(c["look_tags"])
     # 人数タグが scene に無ければ追加
-    if genders and not re.search(r"\b\d(girl|boy|other)s?\b", scene):
+    scene = clean_tags(scene)
+    if genders and not re.search(r"\b\d\+?(girl|boy|other)s?\b", scene):
         parts.append(", ".join(dict.fromkeys(genders)))
     if scene:
-        parts.append(scene)
+        # コマの内容（何をしているか・何があるか・どこか）を前に置き、少し強める
+        parts.append(f"({re.sub(r'[()]', '', scene)}){SCENE_WEIGHT}" if MODELS.compel is not None else scene)
     parts.extend(appear)
+    st = re.sub(r"[()]", "", (req.style_tags or "").strip().strip(","))
+    if st:
+        # 画風の言葉は内容のあとに置く（前に置いて強めると、内容より画風が勝ってしまう）
+        parts.append(f"({st}){STYLE_WEIGHT}" if MODELS.compel is not None and STYLE_WEIGHT != 1.0 else st)
     if req.monochrome:
         parts.append(MONO_TAGS)
     parts.append(QUALITY)
     body = ", ".join(p for p in parts if p)
-    st = (req.style_tags or "").strip().strip(",")
-    if st:
-        # 画風タグを先頭に置いて少し強める（compel が使えないときは括弧がそのまま入るので外す）
-        st = re.sub(r"[()]", "", st)
-        body = (f"({st}){STYLE_WEIGHT}, " if MODELS.compel is not None else f"{st}, ") + body
     if req.lora_id:
         body = f"{LORA_TRIGGER}, " + body
     return body
@@ -1829,6 +1922,38 @@ def panel(req: PanelReq):
         return draw_panel(req)
 
 
+class TagsReq(BaseModel):
+    panels: List[Dict[str, Any]] = []  # shot_ja, characters, dialogue, prompt
+    synopsis: str = ""
+    characters: List[Dict[str, Any]] = []
+
+
+@app.post("/tags")
+def tags_job(req: TagsReq):
+    """書き直したコマの説明（日本語）から、画像用の英語タグを作る。"""
+    require_ready()
+    if not req.panels:
+        raise HTTPException(400, "コマがありません")
+    job = new_job("tags")
+    n = len(req.panels)
+
+    def fn(job):
+        tr = job_tracker(job)
+        job["_tracker"] = tr
+        expect = 80 * n
+        tr.add("tags", MODELS.swap_cost("llm") + expect / sp("tok") + 1)
+        tr.stage("tags", f"{n}コマの絵の指示を作っています")
+        if MOCK:
+            mock_sleep(0.3, tr, 2)
+        tags = retag_panels(req.panels, req.synopsis, chars_text(req.characters),
+                            on_tokens=lambda k: tr.update(min(0.98, k / expect)))
+        tr.close("完了")
+        return {"tags": tags}
+
+    run_job(job, fn)
+    return {"job_id": job["id"]}
+
+
 @app.post("/panel_job")
 def panel_job(req: PanelReq):
     """1コマ描く（ジョブとして受け付け、進み具合を /job/{id} で返す）。"""
@@ -1855,6 +1980,9 @@ def panel_job(req: PanelReq):
 LORA_DIR = os.environ.get("MANGA_LORA_DIR", "/content/mm_lora")
 # 学習した画風を残しておく Google ドライブのフォルダ（ノートブックが渡す）。本人のドライブだけに置き、共有はしない
 LORA_DRIVE = os.environ.get("MANGA_LORA_DRIVE", "")
+if not LORA_DRIVE and os.path.isdir("/content/drive/MyDrive"):
+    # ノートブックが渡し忘れても、ドライブがつながっていれば同じ場所に残す
+    LORA_DRIVE = "/content/drive/MyDrive/MangaMaker/lora"
 LORA_TRIGGER = "mmstyle"
 LORAS: Dict[str, Dict[str, Any]] = {}  # lora_id -> 情報
 
