@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
@@ -889,7 +889,8 @@ class Models:
             self.pipe.disable_lora()
 
     def train_lora(self, lid: str, data: List[Dict[str, Any]], steps: int, tr: Tracker,
-                   check_cancel: Callable[[], None]):
+                   check_cancel: Callable[[], None], start_step: int = 0, init_path: Optional[str] = None,
+                   ckpt_cb: Optional[Callable[[int, Dict[str, Any]], None]] = None, ckpt_every: int = 200):
         """切り出したコマで UNet に LoRA を学習させる。終わったらすぐ使える状態にする。"""
         import numpy as np
         import torch
@@ -963,6 +964,12 @@ class Models:
         unet.add_adapter(LoraConfig(r=16, lora_alpha=16, init_lora_weights="gaussian",
                                     target_modules=["to_k", "to_q", "to_v", "to_out.0",
                                                     "ff.net.0.proj", "ff.net.2"]), adapter_name=lid)
+        if init_path:  # 途中まで学習した状態から続ける
+            from safetensors.torch import load_file
+            from peft import set_peft_model_state_dict
+            res = set_peft_model_state_dict(unet, load_file(init_path), adapter_name=lid)
+            log(f"途中まで学習した状態を読み込みました（{start_step}/{steps}ステップ）"
+                + (f"・読めなかった部分 {len(res.unexpected_keys)}" if getattr(res, "unexpected_keys", None) else ""))
         params = []
         for n, p in unet.named_parameters():
             if "lora_" in n and f".{lid}." in n:
@@ -985,7 +992,7 @@ class Models:
         t0 = time.time()
         try:
             order: List[int] = []
-            for st in range(steps):
+            for st in range(start_step, steps):
                 if not order:
                     order = list(range(len(cached)))
                     random.shuffle(order)
@@ -997,7 +1004,7 @@ class Models:
                 target = sched.get_velocity(lat, noise, t) if vpred else noise
                 for g in opt.param_groups:
                     # 最初はゆっくり上げ、終わりに向けて少し下げる（絵柄を安定させる）
-                    g["lr"] = LR * min(1.0, (st + 1) / 50) * (0.35 + 0.65 * math.cos(math.pi / 2 * st / max(1, steps)))
+                    g["lr"] = LR * min(1.0, (st - start_step + 1) / 50) * (0.35 + 0.65 * math.cos(math.pi / 2 * st / max(1, steps)))
                 with torch.autocast("cuda", dtype=torch.float16):
                     pred = unet(noisy, t, encoder_hidden_states=pe,
                                 added_cond_kwargs={"text_embeds": pooled, "time_ids": tids}).sample
@@ -1013,7 +1020,16 @@ class Models:
                 if st % 5 == 4 or st == steps - 1:
                     tr.update((st + 1) / steps, f"画風を学習しています（{st + 1}/{steps}）")
                     check_cancel()
-                if st == 20:
+                if ckpt_cb and (st + 1) % ckpt_every == 0 and st + 1 < steps:
+                    # 途中経過をドライブに残す（Colabが切れても、ここから続けられる）
+                    try:
+                        from peft.utils import get_peft_model_state_dict
+                        sd = {k: v.detach().to("cpu", torch.float16).contiguous()
+                              for k, v in get_peft_model_state_dict(unet, adapter_name=lid).items()}
+                        ckpt_cb(st + 1, sd)
+                    except Exception as e:
+                        log(f"途中経過を残せませんでした（学習は続けます）: {e}")
+                if st == start_step + 20:
                     per = (time.time() - t0) / 21
                     SPEED[self.profile]["lora_step"] = per
                     tr.set_prior("train", per * steps)
@@ -1561,6 +1577,7 @@ def health():
         "loras": list(LORAS.keys()),
         "lora_saved": lora_saved_ids(),
         "last_error": STATE.get("last_error"),
+        "lora_unfinished": work_list(),
         "drive": STATE.get("drive") or {},
     }
 
@@ -2368,6 +2385,110 @@ def save_lora_to_drive(lid: str, meta: Dict[str, Any]) -> bool:
     return False
 
 
+# ---------------- 学習の途中経過（Colabが切れても続きから学習できるように、ドライブに残す）
+def lora_work_dir(lid: str) -> str:
+    return os.path.join(LORA_DRIVE, "_work", lid) if LORA_DRIVE else ""
+
+
+def _write_json_drive(path: str, obj: Any):
+    text = json.dumps(obj, ensure_ascii=False, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+
+
+def work_save_data(lid: str, data: List[Dict[str, Any]], state: Dict[str, Any], tr: Optional[Tracker] = None) -> bool:
+    """学習に使う絵と説明、学習の設定をドライブに残す。"""
+    wd = lora_work_dir(lid)
+    if not wd:
+        return False
+    try:
+        os.makedirs(wd, exist_ok=True)
+        items = []
+        for i, d in enumerate(data):
+            fn = f"img_{i:03d}.jpg"
+            buf = io.BytesIO()
+            d["img"].convert("RGB").save(buf, "JPEG", quality=93)
+            with open(os.path.join(wd, fn), "wb") as f:
+                f.write(buf.getvalue())
+            items.append({"file": fn, "size": list(d["size"]), "bucket": list(d["bucket"]), "caption": d["caption"]})
+            if tr and i % 10 == 0:
+                tr.update(min(0.95, (i + 1) / len(data)), f"続きから学習できるように、学習の材料をドライブに残しています（{i + 1}/{len(data)}）")
+        _write_json_drive(os.path.join(wd, "data.json"), items)
+        _write_json_drive(os.path.join(wd, "state.json"), state)
+        mm_log(f"画風 {lid} の学習の材料をドライブに残しました（{len(items)}枚）")
+        return True
+    except Exception as e:
+        mm_log(f"画風 {lid} の学習の材料をドライブに残せませんでした（学習は続けます）: {type(e).__name__}: {e}")
+        return False
+
+
+def work_checkpoint(lid: str, step: int, sd: Dict[str, Any], state: Dict[str, Any]):
+    """学習の途中の状態（LoRAの重み）をドライブに残す。"""
+    wd = lora_work_dir(lid)
+    if not wd or not os.path.isdir(wd):
+        return
+    from safetensors.torch import save_file
+    os.makedirs(LORA_DIR, exist_ok=True)
+    tmp = os.path.join(LORA_DIR, f"{lid}.ckpt.safetensors")
+    save_file(sd, tmp)
+    _copy_to_drive(tmp, os.path.join(wd, "ckpt.safetensors"))
+    state["step"] = int(step)
+    state["updated"] = time.time()
+    _write_json_drive(os.path.join(wd, "state.json"), state)
+    log(f"途中経過をドライブに残しました（{step}/{state.get('steps')}ステップ）")
+
+
+_WORK_CACHE: Dict[str, Any] = {"at": 0.0, "items": []}
+
+
+def work_list(force: bool = False) -> List[Dict[str, Any]]:
+    """途中で止まった学習の一覧（今動いている学習は除く）。"""
+    if not force and time.time() - _WORK_CACHE["at"] < 10:
+        return _WORK_CACHE["items"]
+    out = []
+    root = os.path.join(LORA_DRIVE, "_work") if LORA_DRIVE else ""
+    running = {j.get("lora_id") for j in JOBS.values() if j["kind"] == "lora" and j["status"] in ("queued", "running")}
+    try:
+        for lid in sorted(os.listdir(root)) if root and os.path.isdir(root) else []:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", lid) or lid in running:
+                continue
+            try:
+                st = json.load(open(os.path.join(root, lid, "state.json"), encoding="utf-8"))
+            except Exception:
+                continue
+            out.append({k: st.get(k) for k in ("id", "name", "step", "steps", "samples", "created", "base")})
+    except Exception as e:
+        log(f"途中の学習の一覧を読めませんでした: {e}")
+    out.sort(key=lambda m: -float(m.get("created") or 0))
+    _WORK_CACHE.update(at=time.time(), items=out)
+    return out
+
+
+def work_load(lid: str):
+    wd = lora_work_dir(lid)
+    st = json.load(open(os.path.join(wd, "state.json"), encoding="utf-8"))
+    items = json.load(open(os.path.join(wd, "data.json"), encoding="utf-8"))
+    data = []
+    for it in items:
+        img = Image.open(os.path.join(wd, it["file"])).convert("RGB")
+        data.append({"img": img, "size": tuple(it["size"]), "bucket": tuple(it["bucket"]), "caption": it["caption"]})
+    ck = os.path.join(wd, "ckpt.safetensors")
+    return st, data, (ck if os.path.exists(ck) and int(st.get("step") or 0) > 0 else None)
+
+
+def work_remove(lid: str):
+    wd = lora_work_dir(lid)
+    if wd and os.path.isdir(wd):
+        import shutil
+        shutil.rmtree(wd, ignore_errors=True)
+    _WORK_CACHE["at"] = 0.0
+
+
 def ensure_lora(lid: str):
     """まだ読み込んでいない画風をドライブから読み込む（GPU_LOCK を持った状態で呼ぶ）。"""
     if lid in LORAS and (MOCK or lid in MODELS.adapters):
@@ -2617,6 +2738,151 @@ def lora_prior(profile: str, n_crops: int, n_cap: int, steps: int, per_batch: in
     }
 
 
+def run_lora_training(lid: str, data: List[Dict[str, Any]], steps: int, tr: Tracker,
+                      check_cancel: Callable[[], None], state: Dict[str, Any], start_step: int = 0,
+                      init_path: Optional[str] = None):
+    """LoRAを学習する（途中経過をドライブに残す）。模擬では待つだけ。"""
+    def ckpt(step, sd):
+        work_checkpoint(lid, step, sd, state)
+
+    if MOCK:
+        mock_sleep(len(data) * 0.01 + 0.5, tr)
+        tr.stage("train", f"画風を学習しています（{start_step}/{steps}）")
+        for st in range(start_step, steps):
+            if st % 10 == 0:
+                check_cancel()
+                time.sleep(sp("lora_step") * 10)
+                tr.update((st + 1) / steps, f"画風を学習しています（{st + 1}/{steps}）")
+            if (st + 1) % 200 == 0 and st + 1 < steps and lora_work_dir(lid) and os.path.isdir(lora_work_dir(lid)):
+                with open(os.path.join(lora_work_dir(lid), "ckpt.safetensors"), "wb") as f:
+                    f.write(b"mock")
+                state["step"] = st + 1
+                _write_json_drive(os.path.join(lora_work_dir(lid), "state.json"), state)
+        mock_sleep(0.5, tr)
+        os.makedirs(LORA_DIR, exist_ok=True)
+        with open(os.path.join(LORA_DIR, f"{lid}.safetensors"), "wb") as f:
+            f.write(b"mock")
+        return
+    try:
+        MODELS.train_lora(lid, data, steps, tr, check_cancel, start_step=start_step, init_path=init_path, ckpt_cb=ckpt)
+    except Exception as e:
+        if "out of memory" not in str(e).lower():
+            raise
+        # GPUのメモリが足りなかったら、絵を小さくしてもう一度
+        log("GPUのメモリが足りないので、絵を小さくして学習し直します")
+        MODELS._empty()
+        for d in data:
+            d["bucket"] = lora_bucket(d["size"][0], d["size"][1], 704)
+        MODELS.train_lora(lid, data, steps, tr, check_cancel, start_step=start_step, init_path=init_path, ckpt_cb=ckpt)
+
+
+def finish_lora(lid: str, name: str, steps: int, info: Dict[str, Any], sample_cap: str,
+                tr: Tracker, large: bool) -> Dict[str, Any]:
+    """学習が終わった画風をドライブに保存し、試しに1コマ描く。保存できたら途中経過は消す。"""
+    meta = {"id": lid, "name": name, "trigger": LORA_TRIGGER, "created": time.time(), "steps": steps, "base": SD_KEY,
+            "samples": info.get("samples"), "pages": info.get("pages"), "panels": info.get("panels"),
+            "counts": info.get("counts") or {}, "faces_found": info.get("faces_found"),
+            "thumbs": info.get("thumbs") or [], "sample": ""}
+    tr.stage("save", "ドライブに保存しています")
+    saved = save_lora_to_drive(lid, meta)
+    LORAS[lid] = {k: v for k, v in meta.items() if k not in ("thumbs", "sample")}
+    LORAS[lid]["file"] = os.path.join(LORA_DIR, f"{lid}.safetensors")
+    LORAS[lid]["_meta"] = meta  # あとで「ドライブに保存し直す」ときに使う
+    if saved:
+        work_remove(lid)  # 保存できたので、途中経過はもう要らない
+    sample_b64 = ""
+    if MOCK:
+        sample_b64 = image_to_b64(shrink(mock_panel(sample_cap, 832, 1216, 1), 768), "JPEG", 88)
+    else:
+        try:
+            tr.update(0.5, "学習した画風で試しに1コマ描いています")
+            sample_img = MODELS.generate(sample_cap, BASE_NEG, 832, 1216, 1234, STATE["default_steps"], 5.0,
+                                         None, "style", 0.0, None, lora_id=lid, lora_scale=1.0)
+            sample_b64 = image_to_b64(shrink(sample_img, 768), "JPEG", 88)
+        except Exception as e:
+            log(f"試し描きはできませんでした（学習した画風はそのまま使えます）: {type(e).__name__}: {e}")
+            traceback.print_exc()
+        if not large:
+            try:
+                tr.stage("reload", "言語モデルを戻しています")
+                MODELS.reload_llm()
+            except Exception as e:
+                log(f"言語モデルを戻せませんでした（次に使うときに読み直します）: {e}")
+    if sample_b64:  # 試し描きの絵を一覧用に小さくして残す
+        meta["sample"] = image_to_b64(shrink(b64_to_image(sample_b64), 384), "JPEG", 82)
+        if saved:
+            try:
+                _write_json_drive(lora_meta_path(lid), meta)
+            except Exception as e:
+                log(f"試し描きの絵をドライブに書けませんでした: {e}")
+    tr.close("完了")
+    return {"lora_id": lid, "name": name, "trigger": LORA_TRIGGER, "steps": steps, "base": SD_KEY,
+            "samples": info.get("samples"), "pages": info.get("pages"), "panels": info.get("panels"),
+            "counts": info.get("counts") or {}, "faces_found": info.get("faces_found"),
+            "thumbs": info.get("thumbs") or [], "saved": saved, "save_error": LORA_SAVE_ERR.get(lid, ""),
+            "sample": sample_b64}
+
+
+class LoraResumeReq(BaseModel):
+    lora_id: str
+
+
+@app.post("/lora/resume")
+def lora_resume(req: LoraResumeReq):
+    """Colabが切れて途中で止まった学習を、ドライブに残した途中経過から続ける。"""
+    require_ready()
+    lid = req.lora_id
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", lid) or not lora_work_dir(lid) or not os.path.isdir(lora_work_dir(lid)):
+        raise HTTPException(410, "途中の学習が見つかりません（ドライブから消えた可能性があります）")
+    for j in JOBS.values():
+        if j["kind"] == "lora" and j["status"] in ("queued", "running"):
+            raise HTTPException(409, "画風の学習はすでに進んでいます")
+    large = (STATE["profile"] == "large") or MOCK
+    job = new_job("lora")
+    job["lora_id"] = lid
+
+    def fn(job):
+        tr = job_tracker(job)
+        job["_tracker"] = tr
+        tr.add("load", 20, timed=True)
+        tr.stage("load", "ドライブから学習の途中経過を読み出しています")
+        try:
+            state, data, ck = work_load(lid)
+        except Exception as e:
+            raise RuntimeError(f"途中の学習を読み出せませんでした（{type(e).__name__}: {e}）")
+        steps = int(state.get("steps") or 1000)
+        start = int(state.get("step") or 0) if ck else 0
+        tr.add("prep", 6 + len(data) * 0.25)
+        tr.add("train", (steps - start) * sp("lora_step"))
+        tr.add("save", 4 + panel_seconds())
+        job["partial"] = {"counts": state.get("counts") or {}, "thumbs": state.get("thumbs") or [],
+                          "samples": state.get("samples"), "pages": state.get("pages"),
+                          "panels": state.get("panels"), "faces_found": state.get("faces_found")}
+        tr.stage("prep", f"続きから学習する準備をしています（{start}/{steps}ステップから）")
+        mm_log(f"画風 {lid} の学習を {start}/{steps} ステップから続けます")
+
+        def check_cancel():
+            if job.get("cancel"):
+                raise RuntimeError("学習を止めました")
+
+        run_lora_training(lid, data, steps, tr, check_cancel, state, start_step=start, init_path=ck)
+        info = {k: state.get(k) for k in ("samples", "pages", "panels", "counts", "faces_found", "thumbs")}
+        return finish_lora(lid, state.get("name") or "画風", steps, info,
+                           state.get("sample_caption") or f"{LORA_TRIGGER}, 1girl, upper body", tr, large)
+
+    run_job(job, fn)
+    return {"job_id": job["id"], "estimate": 60}
+
+
+@app.post("/lora/work/{lora_id}/delete")
+def lora_work_delete(lora_id: str):
+    """途中で止まった学習を消す（続きからはできなくなる）。"""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", lora_id):
+        raise HTTPException(400, "名前が正しくありません")
+    work_remove(lora_id)
+    return {"ok": True}
+
+
 @app.post("/lora/train")
 def lora_train(req: LoraReq):
     """参考画像（漫画のページ）から画風を学習する。"""
@@ -2642,6 +2908,7 @@ def lora_train(req: LoraReq):
         lim_panels, lim_faces = int(lim_panels * k / 160), int(lim_faces * k / 160)
     job = new_job("lora")
     lid = "s" + uuid.uuid4().hex[:8]
+    job["lora_id"] = lid
 
     def fn(job):
         try:
@@ -2807,76 +3074,19 @@ def lora_train(req: LoraReq):
             cap = f"{LORA_TRIGGER}, " + s["tags"]
             cap += (", monochrome, greyscale" if is_mono(img) else ", color")
             data.append({"img": img, "size": (w, h), "bucket": (bw, bh), "caption": cap})
-        if MOCK:
-            mock_sleep(len(data) * 0.01 + 0.5, tr)
-            tr.stage("train", f"画風を学習しています（0/{steps}）")
-            for st in range(steps):
-                if st % 10 == 0:
-                    check_cancel()
-                    time.sleep(sp("lora_step") * 10)
-                    tr.update((st + 1) / steps, f"画風を学習しています（{st + 1}/{steps}）")
-            mock_sleep(0.5, tr)
-            os.makedirs(LORA_DIR, exist_ok=True)
-            with open(os.path.join(LORA_DIR, f"{lid}.safetensors"), "wb") as f:
-                f.write(b"mock")
-        else:
-            try:
-                MODELS.train_lora(lid, data, steps, tr, check_cancel)
-            except Exception as e:
-                if "out of memory" not in str(e).lower():
-                    raise
-                # GPUのメモリが足りなかったら、絵を小さくしてもう一度
-                log("GPUのメモリが足りないので、絵を小さくして学習し直します")
-                MODELS._empty()
-                for d in data:
-                    d["bucket"] = lora_bucket(d["size"][0], d["size"][1], 704)
-                MODELS.train_lora(lid, data, steps, tr, check_cancel)
-        # 4) まずドライブに保存する（試し描きで失敗しても、学習した画風は残るように）
-        name = (req.name or "").strip()[:40] or time.strftime("%m/%d %H:%M の画風", time.localtime(time.time() + 9 * 3600))
-        meta = {"id": lid, "name": name, "trigger": LORA_TRIGGER, "created": time.time(), "steps": steps, "base": SD_KEY,
-                "samples": len(samples), "pages": n_pages, "panels": len(boxes), "counts": counts,
-                "faces_found": n_found_faces, "thumbs": thumbs, "sample": ""}
-        tr.stage("save", "ドライブに保存しています")
-        saved = save_lora_to_drive(lid, meta)
-        LORAS[lid] = {k: v for k, v in meta.items() if k not in ("thumbs", "sample")}
-        LORAS[lid]["file"] = os.path.join(LORA_DIR, f"{lid}.safetensors")
-        LORAS[lid]["_meta"] = meta  # あとで「ドライブに保存し直す」ときに使う
-
-        # 5) 学習した画風で試しに1コマ描く（失敗しても学習結果はそのまま使える）
-        sample_b64 = ""
-        if MOCK:
-            sample_img = mock_panel(f"{LORA_TRIGGER}, " + samples[0]["tags"], 832, 1216, 1)
-            sample_b64 = image_to_b64(shrink(sample_img, 768), "JPEG", 88)
-        else:
-            try:
-                tr.update(0.5, "学習した画風で試しに1コマ描いています")
-                ex = next((s for s in samples if s["kind"] == "upper"), samples[0])
-                prompt = f"{LORA_TRIGGER}, {ex['tags']}, " + ("monochrome, greyscale" if is_mono(crop_of(ex['box'])) else "color")
-                sample_img = MODELS.generate(prompt, BASE_NEG, 832, 1216, 1234, STATE["default_steps"], 5.0,
-                                             None, "style", 0.0, None, lora_id=lid, lora_scale=1.0)
-                sample_b64 = image_to_b64(shrink(sample_img, 768), "JPEG", 88)
-            except Exception as e:
-                log(f"試し描きはできませんでした（学習した画風はそのまま使えます）: {type(e).__name__}: {e}")
-                traceback.print_exc()
-            if not large:
-                try:
-                    tr.stage("reload", "言語モデルを戻しています")
-                    MODELS.reload_llm()
-                except Exception as e:
-                    log(f"言語モデルを戻せませんでした（次に使うときに読み直します）: {e}")
-        if sample_b64:  # 試し描きの絵を一覧用に小さくして残す
-            meta["sample"] = image_to_b64(shrink(b64_to_image(sample_b64), 384), "JPEG", 82)
-            if saved:
-                try:
-                    with open(lora_meta_path(lid), "w", encoding="utf-8") as f:
-                        f.write(json.dumps(meta, ensure_ascii=False))
-                except Exception as e:
-                    log(f"試し描きの絵をドライブに書けませんでした: {e}")
-        tr.close("完了")
-        return {"lora_id": lid, "name": name, "trigger": LORA_TRIGGER, "steps": steps, "base": SD_KEY, "samples": len(samples),
-                "pages": n_pages, "panels": len(boxes), "counts": counts, "faces_found": n_found_faces,
-                "thumbs": thumbs, "saved": saved, "save_error": LORA_SAVE_ERR.get(lid, ""),
-                "sample": sample_b64}
+        name0 = (req.name or "").strip()[:40] or time.strftime("%m/%d %H:%M の画風", time.localtime(time.time() + 9 * 3600))
+        ex = next((x for x in samples if x["kind"] == "upper"), samples[0])
+        sample_cap = f"{LORA_TRIGGER}, {ex['tags']}, " + ("monochrome, greyscale" if is_mono(crop_of(ex['box'])) else "color")
+        state = {"id": lid, "name": name0, "steps": steps, "step": 0, "created": time.time(), "base": SD_KEY,
+                 "samples": len(samples), "pages": n_pages, "panels": len(boxes), "counts": counts,
+                 "faces_found": n_found_faces, "thumbs": thumbs, "sample_caption": sample_cap}
+        tr.update(0.6, "続きから学習できるように、学習の材料をドライブに残しています")
+        work_save_data(lid, data, state, tr)
+        run_lora_training(lid, data, steps, tr, check_cancel, state)
+        # 4) 保存と試し描き
+        info = {"samples": len(samples), "pages": n_pages, "panels": len(boxes), "counts": counts,
+                "faces_found": n_found_faces, "thumbs": thumbs}
+        return finish_lora(lid, name0, steps, info, sample_cap, tr, large)
 
     run_job(job, fn)
     total = sum(lora_prior(STATE["profile"] or "small", n_pages * 7, n_cap,

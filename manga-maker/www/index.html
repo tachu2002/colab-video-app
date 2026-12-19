@@ -299,6 +299,11 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
     <button class="btn block ghost" id="btnLoraStop" style="display:none;margin-top:8px">学習を止める</button>
     <div id="loraProg"></div>
     <div id="loraResult"></div>
+    <div id="loraWorkBox" style="display:none">
+      <label class="f">途中で止まった学習</label>
+      <p class="hint" style="margin-top:2px">Colabが切れて止まった学習です。ドライブに残した途中経過から続けられます。</p>
+      <div id="loraWork"></div>
+    </div>
     <div id="loraSavedBox">
       <div class="row" style="justify-content:space-between;align-items:flex-end">
         <label class="f">ドライブに保存した画風</label>
@@ -875,7 +880,7 @@ function keepAlive() {
   clearTimeout(aliveTimer);
   aliveTimer = setTimeout(async () => {
     if (!server.ok || S.demo) return;
-    try { server.info = await http("/health", null, 15000); checkLoraAlive(); keepAlive(); }
+    try { server.info = await http("/health", null, 15000); checkLoraAlive(); renderLoraWork(); keepAlive(); }
     catch (e) { if (generating) { keepAlive(); return; } server.ok = false; toast("Colab との接続が切れました", "ng"); renderColab(); pollDrive(true); }
   }, 25000);
 }
@@ -1142,7 +1147,7 @@ async function resaveLora(btn) {
   }
 }
 function renderLora() {
-  renderLoraEst();
+  renderLoraEst(); renderLoraWork();
   const L = P.lora, box = $("#loraResult");
   $("#btnLora").textContent = L ? "学習し直す" : "画風を学習する";
   $("#loraUse").style.display = L && !L.lost ? "" : "none";
@@ -1197,7 +1202,7 @@ async function trainLora() {
   if (!server.ok) { toast("先に Colab とつないでください", "ng"); showView("conn"); return; }
   if (generating) { toast("コマを描き終えてから学習してください", "ng"); return; }
   const est = loraEstText();
-  if (!(await confirmModal(`参考画像 ${P.refs.length}枚から画風を学習します。<br><span class="mini">${esc(est.text)}${est.warn ? esc(est.warn) : ""}そのあいだはコマを描けません。アプリを閉じても学習は続き、開き直すと続きの様子が見られます。</span>`, "学習する"))) return;
+  if (!(await confirmModal(`参考画像 ${P.refs.length}枚から画風を学習します。<br><span class="mini">${esc(est.text)}${est.warn ? esc(est.warn) : ""}そのあいだはコマを描けません。アプリを閉じても学習は続き、開き直すと続きの様子が見られます。<br>学習中は、Colabのページを閉じたり、ほかのタブに切り替えたりしないでください。Colabが切れても、途中経過をドライブに残すので続きから学習できます。</span>`, "学習する"))) return;
   const btn = $("#btnLora"); btn.disabled = true; keepAwake(true);
   $("#loraResult").innerHTML = ""; delete $("#loraResult").dataset.partial;
   const up = new Prog("#loraProg", "参考画像を送っています");
@@ -1254,6 +1259,53 @@ async function fetchLoraList() {
   renderLoraSaved();
 }
 function fmtDate(sec) { const d = new Date(sec * 1000); return `${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; }
+function renderLoraWork() {
+  const items = (server.ok && server.info && server.info.lora_unfinished) || [];
+  $("#loraWorkBox").style.display = items.length ? "" : "none";
+  const box = $("#loraWork"); box.innerHTML = "";
+  items.forEach((w, i) => {
+    const d = document.createElement("div"); d.className = "lsaved"; d.style.animationDelay = i * 40 + "ms";
+    const pct = w.steps ? Math.round(100 * (w.step || 0) / w.steps) : 0;
+    d.innerHTML = `<div class="lmeta"><b>${esc(w.name || w.id)}</b><span class="mini">${w.created ? fmtDate(w.created) + "・" : ""}${w.step || 0}/${w.steps || "?"}ステップ（${pct}%）まで・${w.samples || "?"}枚</span></div>
+      <button class="btn small">続きから学習</button><button class="btn small ghost danger">消す</button>`;
+    const [go, del] = d.querySelectorAll("button");
+    go.onclick = () => resumeLoraWork(w, go);
+    del.onclick = () => deleteLoraWork(w);
+    box.appendChild(d);
+  });
+}
+async function refreshHealth() { try { server.info = await http("/health", null, 15000); } catch (_) {} }
+async function resumeLoraWork(w, btn) {
+  if (loraJob) { toast("学習が終わってから選んでください", "ng"); return; }
+  if (generating) { toast("コマを描き終えてから学習してください", "ng"); return; }
+  if (!server.ok) { toast("先に Colab とつないでください", "ng"); showView("conn"); return; }
+  if (!(await confirmModal(`「${esc(w.name || w.id)}」の学習を、${w.step || 0}/${w.steps}ステップから続けます。<br><span class="mini">学習中は、Colabのページを閉じたり、ほかのタブに切り替えたりしないでください。また切れても、ここから続けられます。</span>`, "続きから学習"))) return;
+  btn.disabled = true; $("#btnLora").disabled = true; keepAwake(true);
+  $("#loraResult").innerHTML = ""; delete $("#loraResult").dataset.partial;
+  const pr = new Prog("#loraProg", "続きから学習する準備をしています");
+  try {
+    const r = await http("/lora/resume", { lora_id: w.id }, 60000);
+    loraJob = r.job_id; P.loraJob = r.job_id; saveSoon();
+    $("#btnLoraStop").style.display = "";
+    const res = await waitJob(r.job_id, j => { jobToProg(pr)(j); if (j.partial) renderLoraPartial(j.partial); }, 2000);
+    finishLora(res);
+    pr.done("学習しました", 3000);
+  } catch (e) {
+    const stopped = /止めました/.test(e.message);
+    pr.fail(stopped ? "学習を止めました" : e.message);
+    if (stopped) toast("学習を止めました"); else errorModal("続きからの学習が止まりました", e.message);
+    if (e.net) { server.ok = false; renderColab(); }
+  } finally {
+    loraJob = null; P.loraJob = null; saveSoon();
+    btn.disabled = false; $("#btnLora").disabled = false; $("#btnLoraStop").style.display = "none"; keepAwake(false);
+    await refreshHealth(); renderLora(); fetchLoraList();
+  }
+}
+async function deleteLoraWork(w) {
+  if (!(await confirmModal(`途中で止まった「${esc(w.name || w.id)}」の学習を消しますか？<br><span class="mini">消すと、続きからは学習できなくなります。</span>`, "消す"))) return;
+  try { await http(`/lora/work/${w.id}/delete`, {}, 20000); toast("消しました"); await refreshHealth(); renderLoraWork(); }
+  catch (e) { errorModal("消せませんでした", e.message); }
+}
 function renderLoraSaved() {
   const box = $("#loraSaved"); const items = loraList.filter(m => m.saved);
   const note = {
@@ -2211,7 +2263,7 @@ const Demo = {
   jobs: {}, refs: {}, loras: {},
   async call(path, body) {
     await sleep(150);
-    if (path === "/health") return { ok: true, loading: false, message: "準備完了", gpu: "デモ（GPUなし）", mock: true, profile: null, est: { panel: 3, tok: 50 }, queue: 0, loras: Object.keys(this.loras), lora_saved: Object.keys(this.loras), sd_key: "illustrious", sd_models: { illustrious: "Illustrious XL 0.1" } };
+    if (path === "/health") return { ok: true, loading: false, message: "準備完了", gpu: "デモ（GPUなし）", mock: true, profile: null, est: { panel: 3, tok: 50 }, queue: 0, loras: Object.keys(this.loras), lora_saved: Object.keys(this.loras), sd_key: "illustrious", sd_models: { illustrious: "Illustrious XL 0.1" }, lora_unfinished: this.work || [] };
     if (path === "/refs") { const id = "demo" + Date.now(); this.refs[id] = (body.images || []).length; return { ref_id: id, count: this.refs[id] }; }
     if (path === "/refs/new") { const id = "demo" + Date.now(); this.refs[id] = 0; return { ref_id: id }; }
     let m = path.match(/^\/refs\/([^/]+)$/);
@@ -2233,6 +2285,8 @@ const Demo = {
         characters: recast ? [{ name: "タマ", role: "主人公", gender_tag: "1girl", look_ja: "猫耳の少女", look_tags: "cat ears, 1girl" }, { name: "ポチ", role: "相棒", gender_tag: "1boy", look_ja: "犬耳の少年", look_tags: "dog ears, 1boy" }] : [] };
     });
     if (path === "/plan") return this.job(async j => this.plan(body, j));
+    if (path === "/lora/resume") return this.job(async j => { await this.steps(j, 8, i => `画風を学習しています（${(i + 1) * 100}/800）`, 0.2); const id = body.lora_id; this.work = (this.work || []).filter(w => w.id !== id); this.loras[id] = { id, name: "続きから学習した画風", created: Date.now() / 1000, steps: 800, saved: true, samples: 160 }; return { lora_id: id, name: "続きから学習した画風", steps: 800, samples: 160, pages: 10, panels: 50, counts: {}, thumbs: [], saved: true }; });
+    if (path.startsWith("/lora/work/")) { const id = path.split("/")[3]; this.work = (this.work || []).filter(w => w.id !== id); return { ok: true }; }
     if (path === "/tags") return this.job(async j => { await this.steps(j, 3, () => "絵の指示を作っています", 0.2); return { tags: (body.panels || []).map(p => "1girl, standing, outdoors, day, smiling, upper body" + ((p.shot_ja || "").includes("雨") ? ", rain" : "")) }; });
     if (path === "/lora/train") {
       const n = this.refs[body.ref_id] || 0;
