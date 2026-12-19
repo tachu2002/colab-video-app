@@ -325,12 +325,14 @@ nav.tabs button.on svg{transform:translateY(-2px) scale(1.08)}
       <button class="chip" data-fmt="yonkoma" data-count="1">4コマ</button>
       <button class="chip" data-fmt="pages" data-count="10">10ページ</button>
       <button class="chip" data-fmt="pages" data-count="20">20ページ</button>
+      <button class="chip" data-fmt="single" data-count="10">1ページ1コマ</button>
       <button class="chip" data-fmt="custom">その他</button>
     </div>
     <div id="customRow" style="display:none;margin-top:8px">
       <div class="chips">
         <button class="chip" data-sub="yonkoma">4コマを複数本</button>
         <button class="chip" data-sub="pages">ページ数を指定</button>
+        <button class="chip" data-sub="single">1ページ1コマでページ数を指定</button>
       </div>
     </div>
     <div class="row" id="countRow" style="margin-top:10px">
@@ -1305,7 +1307,7 @@ function renderMake() {
   $("#countInput").value = P.count; $("#countInput").disabled = !!P.autoName;
   $("#countRow").style.opacity = P.autoName ? .45 : 1;
   $("#countLabel").textContent = P.format === "yonkoma" ? "本数" : "ページ数";
-  $("#countHint").textContent = P.autoName ? "（おまかせ）" : P.format === "yonkoma" ? `（4コマ × ${P.count}本 = ${P.count * 4}コマ）` : `（目安 ${P.count * 4}〜${P.count * 5}コマ）`;
+  $("#countHint").textContent = P.autoName ? "（おまかせ）" : P.format === "yonkoma" ? `（4コマ × ${P.count}本 = ${P.count * 4}コマ）` : P.format === "single" ? `（1ページ1コマ・全部で${P.count}コマ）` : `（目安 ${P.count * 4}〜${P.count * 5}コマ）`;
   $$("#nameChips .chip").forEach(c => c.classList.toggle("on", (c.dataset.auto === "1") === !!P.autoName));
   const story = P.analysis && P.analysis.story;
   $("#nameHint").textContent = P.autoName
@@ -2263,10 +2265,11 @@ const Demo = {
     j.message = "全体の構成を考えています"; j.eta = count * 0.25 + 0.6; await sleep(600);
     for (let i = 0; i < count; i++) {
       j.progress = 0.2 + 0.8 * i / count; j.eta = (count - i) * 0.25; j.message = `${i + 1}/${count}${yon ? "本" : "ページ"}目のネームを作っています`; await sleep(250);
-      const n = yon ? 4 : [4, 5, 3, 6, 5][i % 5]; const panels = [];
+      const one = body.format === "single";
+      const n = yon ? 4 : one ? 1 : [4, 5, 3, 6, 5][i % 5]; const panels = [];
       for (let c = 0; c < n; c++) {
         const s = ss[k++ % Math.max(ss.length, 1)] || "物語が進む";
-        panels.push({ size: !yon && c === 0 && i % 2 === 0 ? "large" : (n === 6 && c > 2 ? "small" : "medium"), shot_ja: `${s}（デモの構図）`, characters: [names[c % names.length]], prompt: "1girl, upper body",
+        panels.push({ size: one ? "large" : !yon && c === 0 && i % 2 === 0 ? "large" : (n === 6 && c > 2 ? "small" : "medium"), shot_ja: `${s}（デモの構図）`, characters: [names[c % names.length]], prompt: "1girl, upper body",
           dialogue: [{ speaker: names[c % names.length], kind: kinds[(c + i) % kinds.length], text: s.slice(0, 22) }].concat(c === 1 ? [{ speaker: names[0], kind: "speech", text: "えっ、ほんとに！？" }] : []),
           sfx: c === n - 1 ? "ドン" : "" });
       }
@@ -2323,7 +2326,7 @@ function bind() {
     if (c.dataset.fmt !== "custom") { P.format = c.dataset.fmt; P.count = Number(c.dataset.count); }
     saveSoon(); renderMake();
   });
-  $$("#customRow .chip").forEach(c => c.onclick = () => { P.format = c.dataset.sub; if (P.format === "pages" && P.count < 2) P.count = 4; saveSoon(); renderMake(); });
+  $$("#customRow .chip").forEach(c => c.onclick = () => { P.format = c.dataset.sub; if (P.format !== "yonkoma" && P.count < 2) P.count = 4; saveSoon(); renderMake(); });
   $("#countInput").oninput = e => { const v = Math.max(1, Math.min(40, parseInt(e.target.value) || 1)); P.count = v; P.fmtChip = "custom"; saveSoon(); renderMake(); };
   $$("#nameChips .chip").forEach(c => c.onclick = () => { P.autoName = c.dataset.auto === "1"; saveSoon(); renderMake(); });
   $$("#modeChips .chip").forEach(c => c.onclick = () => { P.mode = c.dataset.mode; saveSoon(); renderMake(); });

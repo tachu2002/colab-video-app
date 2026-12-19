@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
@@ -1055,6 +1055,8 @@ class Models:
                           os.path.join(LORA_DIR, f"{lid}.safetensors"))
         except Exception as e:
             log(f"LoRAファイルを保存できませんでした: {e}")
+            traceback.print_exc()
+            LORA_FILE_ERR[lid] = f"{type(e).__name__}: {str(e)[:160]}"
         log(f"LoRA {lid}: {steps}ステップ・{time.time() - t0:.0f}秒で学習")
 
 
@@ -1797,11 +1799,12 @@ def plan(req: PlanReq):
         raise HTTPException(400, "あらすじが空です")
     job = new_job("plan")
     yonkoma = req.format == "yonkoma"
+    single = req.format == "single"  # 1ページ1コマ（ページ全体を使う大きな1枚絵）
     auto_len = int(req.count) <= 0
     n_units = 6 if auto_len else max(1, min(int(req.count), 40))
     unit = "本" if yonkoma else "ページ"
     page_unit = "4コマ" if yonkoma else "ページ"
-    ppp = 4 if yonkoma else 5
+    ppp = 4 if yonkoma else (1 if single else 5)
 
     def page_prior(n_panels: int) -> float:
         return (120 * n_panels + 40) / sp("tok") + 1.0
@@ -1815,16 +1818,17 @@ def plan(req: PlanReq):
             tr.add(f"p{i}", page_prior(ppp))
         chars = chars_text(req.characters)
         if MOCK:
-            return mock_plan(req, yonkoma, n_units, tr)
+            return mock_plan(req, yonkoma, n_units, tr, single)
         tr.stage("outline", "全体の構成を考えています")
         if auto_len:
             fmt_desc = "4コマ漫画" if yonkoma else "ストーリー"
             length_rule = ("全体の長さはあなたが話に合わせて決めてよい（4コマなら2〜8本）。" if yonkoma
                            else "全体の長さはあなたが話に合わせて決めてよい（4〜24ページ）。")
         else:
-            fmt_desc = f"4コマ漫画{n_units}本" if yonkoma else f"{n_units}ページ"
+            fmt_desc = f"4コマ漫画{n_units}本" if yonkoma else (f"{n_units}ページ（1ページ1コマ）" if single else f"{n_units}ページ")
             length_rule = f"全{n_units}{page_unit if not yonkoma else unit}。"
         unit_rule = ("1本は必ず4コマ（起・承・転・結）。panels は必ず 4。" if yonkoma
+                     else "1ページは必ず1コマ（ページ全体を使う大きな1枚絵）。panels は必ず 1。1ページで1つの場面がはっきり分かるように。" if single
                      else "1ページは3〜6コマ。見せ場のページはコマを少なく大きく。")
         direction = f"\n# 演出の方針（参考の漫画から）\n{req.direction.strip()}\n" if req.direction.strip() else ""
         outline = MODELS.chat_json(OUTLINE_PROMPT.format(
@@ -1849,7 +1853,7 @@ def plan(req: PlanReq):
             tr.remove(f"p{i}")
         sizes = []
         for u in units:
-            sizes.append(4 if yonkoma else max(1, min(int(u.get("panels") or 4), 7)))
+            sizes.append(4 if yonkoma else 1 if single else max(1, min(int(u.get("panels") or 4), 7)))
         for i, s in enumerate(sizes):
             tr.add(f"q{i}", page_prior(s))
         title = outline.get("title") or "無題"
@@ -1866,7 +1870,10 @@ def plan(req: PlanReq):
                 no=i + 1, total=len(units), summary=u.get("summary", ""), n_panels=n_panels),
                 max_new_tokens=480 * n_panels + 200,
                 on_tokens=lambda k: tr.update(min(0.98, k / expect)))
-            panels = normalize_panels(data.get("panels") or [], n_panels if yonkoma else None)
+            panels = normalize_panels(data.get("panels") or [], n_panels if (yonkoma or single) else None)
+            if single:
+                for p in panels:
+                    p["size"] = "large"
             # 英語タグが足りない・日本語が混じったコマは、内容の説明から作り直す
             weak = [p for p in panels if weak_tags(p["prompt"])]
             if weak:
@@ -1956,7 +1963,7 @@ def normalize_panels(panels: List[Dict[str, Any]], exact: Optional[int]) -> List
     return out
 
 
-def mock_plan(req: PlanReq, yonkoma: bool, n_units: int, tr: Tracker) -> Dict[str, Any]:
+def mock_plan(req: PlanReq, yonkoma: bool, n_units: int, tr: Tracker, single: bool = False) -> Dict[str, Any]:
     sentences = [s for s in re.split(r"[。！？\n]", req.synopsis) if s.strip()] or ["話が始まる"]
     names = [c.get("name", "人物A") for c in req.characters] or ["人物A"]
     tr.stage("outline", "全体の構成を考えています")
@@ -1966,7 +1973,7 @@ def mock_plan(req: PlanReq, yonkoma: bool, n_units: int, tr: Tracker) -> Dict[st
     for i in range(n_units):
         tr.stage(f"p{i}", f"{i + 1}/{n_units}のネームを作っています")
         mock_sleep(0.3, tr, 3)
-        n = 4 if yonkoma else [4, 5, 3, 6][i % 4]
+        n = 4 if yonkoma else 1 if single else [4, 5, 3, 6][i % 4]
         panels = []
         for j in range(n):
             s = sentences[k % len(sentences)]
@@ -2236,6 +2243,33 @@ def lora_saved_meta(lid: str) -> Optional[Dict[str, Any]]:
 
 
 LORA_SAVE_ERR: Dict[str, str] = {}  # 保存できなかった理由（画風ごと）
+LORA_FILE_ERR: Dict[str, str] = {}  # Colab の中にファイルを作れなかった理由
+
+
+def _copy_to_drive(src: str, dst: str):
+    """ドライブ（FUSE）へ確実に書く。shutil.copyfile は Linux で sendfile を使い、
+    ドライブでは失敗することがあるので、普通の読み書き＋fsync で写す。"""
+    size = os.path.getsize(src)
+    with open(src, "rb") as fi, open(dst, "wb") as fo:
+        while True:
+            buf = fi.read(8 * 1024 * 1024)
+            if not buf:
+                break
+            fo.write(buf)
+        fo.flush()
+        try:
+            os.fsync(fo.fileno())
+        except OSError:
+            pass
+    got = 0
+    for _ in range(5):  # ドライブは大きさが少し遅れて見えることがある
+        got = os.path.getsize(dst)
+        if got == size:
+            return
+        time.sleep(1.0)
+    if got == 0:
+        raise OSError("ドライブに書いたファイルが空のままです")
+
 
 
 def save_lora_to_drive(lid: str, meta: Dict[str, Any]) -> bool:
@@ -2244,27 +2278,36 @@ def save_lora_to_drive(lid: str, meta: Dict[str, Any]) -> bool:
     if not LORA_DRIVE:
         LORA_SAVE_ERR[lid] = "Googleドライブがつながっていません（ノートブックを最初から実行し、ドライブの許可を出してください）"
         return False
+    drive_root = LORA_DRIVE.split("/MyDrive")[0] if "/MyDrive" in LORA_DRIVE else os.path.dirname(LORA_DRIVE)
+    if not MOCK and drive_root.startswith("/content/drive") and not os.path.isdir("/content/drive/MyDrive"):
+        LORA_SAVE_ERR[lid] = "Googleドライブの接続が切れています（Colabのドライブのマウントが外れた可能性があります）"
+        return False
     src = os.path.join(LORA_DIR, f"{lid}.safetensors")
     if not os.path.exists(src) or os.path.getsize(src) == 0:
-        LORA_SAVE_ERR[lid] = "学習した画風のファイルを作れませんでした"
+        why = LORA_FILE_ERR.get(lid, "")
+        LORA_SAVE_ERR[lid] = "学習した画風のファイルを作れませんでした" + (f"（{why}）" if why else "")
         return False
-    import shutil
     last = None
     for attempt in range(3):  # ドライブは一時的に書けないことがあるので、少し待って何度か試す
         try:
             os.makedirs(LORA_DRIVE, exist_ok=True)
             dst = os.path.join(LORA_DRIVE, f"{lid}.safetensors")
-            shutil.copyfile(src, dst)  # 名前の付け替え（rename）はドライブで失敗することがあるので直接書く
-            if os.path.getsize(dst) != os.path.getsize(src):
-                raise OSError("書き込んだファイルの大きさが合いません")
+            _copy_to_drive(src, dst)  # 名前の付け替え（rename）はせず、直接書く
+            text = json.dumps(meta, ensure_ascii=False, default=lambda o: o.item() if hasattr(o, "item") else str(o))
             with open(lora_meta_path(lid), "w", encoding="utf-8") as f:
-                json.dump(meta, f, ensure_ascii=False)
+                f.write(text)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
             LORA_SAVE_ERR.pop(lid, None)
             log(f"ドライブに保存しました: {meta.get('name') or lid}（{os.path.getsize(src) / 1e6:.0f}MB）")
             return True
         except Exception as e:
             last = e
-            log(f"ドライブへの保存に失敗（{attempt + 1}回目）: {e}")
+            log(f"ドライブへの保存に失敗（{attempt + 1}回目）: {type(e).__name__}: {e}")
+            traceback.print_exc()
             time.sleep(3 * (attempt + 1))
     LORA_SAVE_ERR[lid] = f"ドライブに書き込めませんでした（{type(last).__name__}: {str(last)[:120]}）"
     return False
@@ -2717,9 +2760,7 @@ def lora_train(req: LoraReq):
                     check_cancel()
                     time.sleep(sp("lora_step") * 10)
                     tr.update((st + 1) / steps, f"画風を学習しています（{st + 1}/{steps}）")
-            tr.stage("save", "学習した画風で試しに1コマ描いています")
-            mock_sleep(1.0, tr)
-            sample_img = mock_panel(f"{LORA_TRIGGER}, " + samples[0]["tags"], 832, 1216, 1)
+            mock_sleep(0.5, tr)
             os.makedirs(LORA_DIR, exist_ok=True)
             with open(os.path.join(LORA_DIR, f"{lid}.safetensors"), "wb") as f:
                 f.write(b"mock")
@@ -2735,27 +2776,52 @@ def lora_train(req: LoraReq):
                 for d in data:
                     d["bucket"] = lora_bucket(d["size"][0], d["size"][1], 704)
                 MODELS.train_lora(lid, data, steps, tr, check_cancel)
-            tr.stage("save", "学習した画風で試しに1コマ描いています")
-            ex = next((s for s in samples if s["kind"] == "upper"), samples[0])
-            prompt = f"{LORA_TRIGGER}, {ex['tags']}, " + ("monochrome, greyscale" if is_mono(crop_of(ex['box'])) else "color")
-            sample_img = MODELS.generate(prompt, BASE_NEG, 832, 1216, 1234, STATE["default_steps"], 5.0,
-                                         None, "style", 0.0, None, lora_id=lid, lora_scale=1.0)
-            if not large:
-                tr.stage("reload", "言語モデルを戻しています")
-                MODELS.reload_llm()
+        # 4) まずドライブに保存する（試し描きで失敗しても、学習した画風は残るように）
         name = (req.name or "").strip()[:40] or time.strftime("%m/%d %H:%M の画風", time.localtime(time.time() + 9 * 3600))
         meta = {"id": lid, "name": name, "trigger": LORA_TRIGGER, "created": time.time(), "steps": steps, "base": SD_KEY,
                 "samples": len(samples), "pages": n_pages, "panels": len(boxes), "counts": counts,
-                "faces_found": n_found_faces, "thumbs": thumbs, "sample": image_to_b64(shrink(sample_img, 384), "JPEG", 82)}
+                "faces_found": n_found_faces, "thumbs": thumbs, "sample": ""}
+        tr.stage("save", "ドライブに保存しています")
         saved = save_lora_to_drive(lid, meta)
         LORAS[lid] = {k: v for k, v in meta.items() if k not in ("thumbs", "sample")}
         LORAS[lid]["file"] = os.path.join(LORA_DIR, f"{lid}.safetensors")
         LORAS[lid]["_meta"] = meta  # あとで「ドライブに保存し直す」ときに使う
+
+        # 5) 学習した画風で試しに1コマ描く（失敗しても学習結果はそのまま使える）
+        sample_b64 = ""
+        if MOCK:
+            sample_img = mock_panel(f"{LORA_TRIGGER}, " + samples[0]["tags"], 832, 1216, 1)
+            sample_b64 = image_to_b64(shrink(sample_img, 768), "JPEG", 88)
+        else:
+            try:
+                tr.update(0.5, "学習した画風で試しに1コマ描いています")
+                ex = next((s for s in samples if s["kind"] == "upper"), samples[0])
+                prompt = f"{LORA_TRIGGER}, {ex['tags']}, " + ("monochrome, greyscale" if is_mono(crop_of(ex['box'])) else "color")
+                sample_img = MODELS.generate(prompt, BASE_NEG, 832, 1216, 1234, STATE["default_steps"], 5.0,
+                                             None, "style", 0.0, None, lora_id=lid, lora_scale=1.0)
+                sample_b64 = image_to_b64(shrink(sample_img, 768), "JPEG", 88)
+            except Exception as e:
+                log(f"試し描きはできませんでした（学習した画風はそのまま使えます）: {type(e).__name__}: {e}")
+                traceback.print_exc()
+            if not large:
+                try:
+                    tr.stage("reload", "言語モデルを戻しています")
+                    MODELS.reload_llm()
+                except Exception as e:
+                    log(f"言語モデルを戻せませんでした（次に使うときに読み直します）: {e}")
+        if sample_b64:  # 試し描きの絵を一覧用に小さくして残す
+            meta["sample"] = image_to_b64(shrink(b64_to_image(sample_b64), 384), "JPEG", 82)
+            if saved:
+                try:
+                    with open(lora_meta_path(lid), "w", encoding="utf-8") as f:
+                        f.write(json.dumps(meta, ensure_ascii=False))
+                except Exception as e:
+                    log(f"試し描きの絵をドライブに書けませんでした: {e}")
         tr.close("完了")
         return {"lora_id": lid, "name": name, "trigger": LORA_TRIGGER, "steps": steps, "base": SD_KEY, "samples": len(samples),
                 "pages": n_pages, "panels": len(boxes), "counts": counts, "faces_found": n_found_faces,
                 "thumbs": thumbs, "saved": saved, "save_error": LORA_SAVE_ERR.get(lid, ""),
-                "sample": image_to_b64(shrink(sample_img, 768), "JPEG", 88)}
+                "sample": sample_b64}
 
     run_job(job, fn)
     total = sum(lora_prior(STATE["profile"] or "small", n_pages * 7, n_cap,
