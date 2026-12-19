@@ -171,7 +171,7 @@ from IPython.display import display, HTML, clear_output
 
 subprocess.run("pkill -f manga_server.py; pkill -f cloudflared", shell=True)
 mm_set(state="starting", step=2, message="サーバーを起動しています", progress=0.0, eta=20.0, url=None)
-env = dict(os.environ, PORT="7860", MANGA_LORA_DRIVE=MM_DIR + "/lora")  # 学習した画風はドライブの MangaMaker/lora に残す（共有しない）
+env = dict(os.environ, PORT="7860", MANGA_LORA_DRIVE=MM_DIR + "/lora", MANGA_LOG_DIR=MM_DIR)  # 学習した画風はドライブの MangaMaker/lora に残す（共有しない）
 server = subprocess.Popen(["python", "/content/manga_server.py"], env=env,
                           stdout=open("/content/server.log", "w"), stderr=subprocess.STDOUT)
 
@@ -247,6 +247,10 @@ try:
                           gpu=h.get("gpu"), profile=h.get("profile"))
                 mm_write()
             MM["busy"] = busy
+            # 調べやすいように、サーバーの版・保存先・最後のエラーも状態に入れる
+            MM["version"] = h.get("version")
+            MM["drive"] = h.get("drive")
+            MM["last_error"] = h.get("last_error")
             line = "✅ 準備完了（" + str(h.get("gpu")) + "）" + ("　描いています…" if busy else "")
         if line != last:
             clear_output(wait=True)

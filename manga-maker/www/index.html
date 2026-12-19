@@ -494,6 +494,25 @@ function confirmModal(html, yes = "OK") {
     $("#modalYes").onclick = () => done(true); $("#modalNo").onclick = () => done(false);
   });
 }
+/** 消えないエラー表示（閉じるまで残る。文はコピーできる） */
+function copyText(t) {
+  try { if (window.Android && Android.writeClipboard) { Android.writeClipboard(t); return Promise.resolve(); } } catch (_) {}
+  if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(t);
+  return Promise.reject(new Error("コピーできませんでした"));
+}
+function errorModal(title, msg) {
+  return new Promise(res => {
+    $("#modalText").innerHTML = `<b style="color:var(--ng,#e66)">${esc(title)}</b>
+      <textarea readonly id="errText" style="width:100%;min-height:110px;margin-top:8px;font-size:13px;line-height:1.5">${esc(msg || "")}</textarea>
+      <div class="row" style="margin-top:6px"><button class="btn small" id="errCopy">文をコピー</button><span class="mini grow" style="margin-left:8px">ドライブの MangaMaker/manga_log.txt にも記録しています</span></div>`;
+    $("#modalNo").style.display = "none"; $("#modalYes").textContent = "閉じる";
+    $("#backdrop").classList.add("show"); $("#modal").classList.add("show");
+    const ta = $("#errText"); ta.onfocus = () => ta.select();
+    $("#errCopy").onclick = () => copyText(`${title}\n${msg || ""}`).then(() => toast("コピーしました", "ok"), () => { ta.focus(); ta.select(); toast("長押しでコピーしてください"); });
+    $("#modalYes").onclick = () => { $("#backdrop").classList.remove("show"); $("#modal").classList.remove("show");
+      $("#modalNo").style.display = ""; $("#modalYes").onclick = null; res(); };
+  });
+}
 function openSheet(html) {
   $("#sheetBody").innerHTML = html;
   $("#backdrop").classList.add("show"); $("#sheet").classList.add("show");
@@ -1004,7 +1023,7 @@ async function addRefFiles(files) {
     if (bad) toast(`${bad}枚は読めませんでした`, "ng");
   } catch (e) {
     P.refs.push(...added.splice(0)); saveSoon(); renderRefs();
-    pr.fail(e.message); toast(e.message, "ng", 5000);
+    pr.fail(e.message); errorModal("参考画像を読み込めませんでした", e.message);
   } finally { refBusy = false; $("#btnAnalyze").disabled = false; }
 }
 function refsSig() { return P.refs.map(r => r.id).join(",").slice(-400) + ":" + P.refs.length; }
@@ -1079,7 +1098,7 @@ async function analyzeRefs(target = "#anaProg") {
     toast(res.story ? "画風と話の流れを読み込みました" : "画風を読み込みました", "ok");
     return res;
   } catch (e) {
-    (pr || up).fail(e.message); toast(e.message, "ng", 6000);
+    (pr || up).fail(e.message); errorModal("参考画像を調べられませんでした", e.message);
     if (e.net) { server.ok = false; renderColab(); }
     return null;
   } finally { btn.disabled = false; keepAwake(false); }
@@ -1119,7 +1138,7 @@ async function resaveLora(btn) {
   } catch (e) {
     P.lora.saveError = e.message; saveSoon();
     if (e.status === 410) { P.lora.lost = true; saveSoon(); }
-    toast(e.message, "ng", 8000); renderLora();
+    errorModal("ドライブに保存できませんでした", e.message); renderLora();
   }
 }
 function renderLora() {
@@ -1196,7 +1215,7 @@ async function trainLora() {
   } catch (e) {
     const stopped = /止めました/.test(e.message);
     (pr || up).fail(stopped ? "学習を止めました" : e.message);
-    toast(stopped ? "学習を止めました" : e.message, stopped ? "" : "ng", 6000);
+    if (stopped) toast("学習を止めました"); else errorModal("画風の学習が止まりました", e.message);
     if (e.net) { server.ok = false; renderColab(); }
     renderLora();
   } finally {
@@ -1216,7 +1235,8 @@ function finishLora(res) {
   const ok = document.createElement("div"); ok.style.textAlign = "center";
   ok.innerHTML = `<svg class="check bounce" viewBox="0 0 54 54"><circle cx="27" cy="27" r="24"/><path d="M16 28l7 7 15-16"/></svg>`;
   $("#loraResult").prepend(ok);
-  toast(res.saved === undefined ? "画風を覚えました。Colabが古い版なのでドライブには保存されていません。ノートブックを開き直してください"
+  if (res.saved === false) errorModal("画風は覚えましたが、ドライブに保存できませんでした", (res.save_error || "理由は分かりませんでした") + "\n\n結果の下の「ドライブに保存し直す」を押してください。Colabを止めると、この画風は消えます。");
+  else toast(res.saved === undefined ? "画風を覚えました。Colabが古い版なのでドライブには保存されていません。ノートブックを開き直してください"
     : res.saved === false ? `画風を覚えました。ドライブには保存できませんでした${res.save_error ? "（" + res.save_error + "）" : ""}。下の「ドライブに保存し直す」を押してください`
     : "画風を覚えました。ドライブにも保存したので、次からは下の一覧から選べます", res.saved ? "ok" : "ng", 9000);
   $("#loraName").value = "";
@@ -1270,7 +1290,7 @@ async function pickLora(m, btn) {
       at: Date.now(), fromDrive: true, base: res.base || m.base };
     P.useLora = true; saveSoon(); pr.done("読み出しました"); renderLora(); renderLoraSaved();
     toast(`「${P.lora.name || "画風"}」を使います`, "ok");
-  } catch (e) { pr.fail(e.message); toast(e.message, "ng", 5000); btn.disabled = false; }
+  } catch (e) { pr.fail(e.message); errorModal("画風を読み出せませんでした", e.message); btn.disabled = false; }
 }
 async function deleteLora(m) {
   if (!(await confirmModal(`「${esc(m.name || m.id)}」をドライブから消しますか？<br><span class="mini">消すと、次からは学習し直さないと使えません。</span>`, "消す"))) return;
@@ -1381,7 +1401,7 @@ async function makeSynopsis() {
     saveSoon(); renderMake();
     pr.done("あらすじができました");
   } catch (e) {
-    if (pr) pr.fail(e.message); toast(e.message, "ng", 6000);
+    if (pr) pr.fail(e.message); errorModal("あらすじを作れませんでした", e.message);
     if (e.net) { server.ok = false; renderColab(); }
   } finally { btn.disabled = false; keepAwake(false); }
 }
@@ -1416,7 +1436,7 @@ async function makePlan() {
     toast("ネームができました", "ok");
     renderStory(); renderManga(); showView("story");
   } catch (e) {
-    if (pr) pr.fail(e.message); toast(e.message, "ng", 5000);
+    if (pr) pr.fail(e.message); errorModal("ネームを作れませんでした", e.message);
     if (e.net) { server.ok = false; renderColab(); }
   } finally {
     btn.disabled = false; keepAwake(false);
@@ -1650,7 +1670,7 @@ async function drawPanels(list, force = false) {
   } catch (e) {
     cur.remove(); all.fail(e.net ? "接続が切れました" : e.message);
     if (e.net) toast("接続が切れました。Colab がまた動き出したら「続きを描く」を押してください", "ng", 7000);
-    else toast(e.message, "ng", 6000);
+    else errorModal("コマを描けませんでした", e.message);
     if (e.net) { server.ok = false; renderColab(); pollDrive(true); }
   } finally {
     generating = false; keepAwake(false);

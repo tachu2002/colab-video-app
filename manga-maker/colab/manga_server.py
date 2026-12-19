@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
@@ -1057,6 +1057,8 @@ class Models:
             log(f"LoRAファイルを保存できませんでした: {e}")
             traceback.print_exc()
             LORA_FILE_ERR[lid] = f"{type(e).__name__}: {str(e)[:160]}"
+            mm_log(f"画風 {lid} のファイルを作れませんでした: {LORA_FILE_ERR[lid]}\n" +
+                   "".join(traceback.format_exc().splitlines(True)[-12:]))
         log(f"LoRA {lid}: {steps}ステップ・{time.time() - t0:.0f}秒で学習")
 
 
@@ -1171,6 +1173,12 @@ def run_job(job, fn):
                 traceback.print_exc()
                 job["status"] = "error"
                 job["error"] = str(e)
+                STATE["last_error"] = {"at": time.time(), "kind": job.get("kind"), "message": str(e)[:500]}
+                try:
+                    mm_log(f"エラー（{job.get('kind')}・{job.get('message') or ''}）: {e}\n" +
+                           "".join(traceback.format_exc().splitlines(True)[-15:]))
+                except Exception:
+                    pass
                 job["message"] = "エラー"
             finally:
                 job["finished"] = time.time()
@@ -1552,6 +1560,8 @@ def health():
         "uptime": round(time.time() - STATE["started_at"]),
         "loras": list(LORAS.keys()),
         "lora_saved": lora_saved_ids(),
+        "last_error": STATE.get("last_error"),
+        "drive": STATE.get("drive") or {},
     }
 
 
@@ -2201,6 +2211,47 @@ LORA_DRIVE = os.environ.get("MANGA_LORA_DRIVE", "")
 if not LORA_DRIVE and os.path.isdir("/content/drive/MyDrive"):
     # ノートブックが渡し忘れても、ドライブがつながっていれば同じ場所に残す
     LORA_DRIVE = "/content/drive/MyDrive/MangaMaker/lora"
+# エラーの記録を書くドライブのフォルダ（MangaMaker）。アプリで消えてしまう文を後から読めるように
+LOG_DIR = os.environ.get("MANGA_LOG_DIR", "") or (os.path.dirname(LORA_DRIVE) if LORA_DRIVE else "")
+LOG_FILE = os.path.join(LOG_DIR, "manga_log.txt") if LOG_DIR else ""
+
+
+def mm_log(text: str):
+    """ドライブの MangaMaker/manga_log.txt に1件書き足す（日本時間つき）。書けなくても止めない。"""
+    line = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 9 * 3600)) + " " + text.rstrip() + "\n"
+    print("[記録] " + text.splitlines()[0] if text else "", flush=True)
+    if not LOG_FILE:
+        return
+    try:
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 1_000_000:  # 大きくなりすぎたら後ろだけ残す
+            with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                keep = f.read()[-200_000:]
+            with open(LOG_FILE, "w", encoding="utf-8") as f:
+                f.write(keep)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+    except Exception as e:
+        print(f"記録を書けませんでした: {e}", flush=True)
+
+
+def drive_check() -> Dict[str, Any]:
+    """保存先のドライブが使えるかを調べる（起動時と健康チェックで使う）。"""
+    info = {"lora_drive": LORA_DRIVE, "drive_mounted": os.path.isdir("/content/drive/MyDrive"),
+            "lora_dir_ok": False, "drive_error": ""}
+    if not LORA_DRIVE:
+        info["drive_error"] = "保存先（MANGA_LORA_DRIVE）が空です"
+        return info
+    try:
+        os.makedirs(LORA_DRIVE, exist_ok=True)
+        info["lora_dir_ok"] = os.path.isdir(LORA_DRIVE)
+    except Exception as e:
+        info["drive_error"] = f"{type(e).__name__}: {e}"
+    return info
 LORA_TRIGGER = "mmstyle"
 LORAS: Dict[str, Dict[str, Any]] = {}  # lora_id -> 情報
 
@@ -2281,11 +2332,13 @@ def save_lora_to_drive(lid: str, meta: Dict[str, Any]) -> bool:
     drive_root = LORA_DRIVE.split("/MyDrive")[0] if "/MyDrive" in LORA_DRIVE else os.path.dirname(LORA_DRIVE)
     if not MOCK and drive_root.startswith("/content/drive") and not os.path.isdir("/content/drive/MyDrive"):
         LORA_SAVE_ERR[lid] = "Googleドライブの接続が切れています（Colabのドライブのマウントが外れた可能性があります）"
+        mm_log(f"画風 {lid} の保存に失敗: {LORA_SAVE_ERR[lid]}")
         return False
     src = os.path.join(LORA_DIR, f"{lid}.safetensors")
     if not os.path.exists(src) or os.path.getsize(src) == 0:
         why = LORA_FILE_ERR.get(lid, "")
         LORA_SAVE_ERR[lid] = "学習した画風のファイルを作れませんでした" + (f"（{why}）" if why else "")
+        mm_log(f"画風 {lid} の保存に失敗: {LORA_SAVE_ERR[lid]}（{src}）")
         return False
     last = None
     for attempt in range(3):  # ドライブは一時的に書けないことがあるので、少し待って何度か試す
@@ -2303,6 +2356,7 @@ def save_lora_to_drive(lid: str, meta: Dict[str, Any]) -> bool:
                     pass
             LORA_SAVE_ERR.pop(lid, None)
             log(f"ドライブに保存しました: {meta.get('name') or lid}（{os.path.getsize(src) / 1e6:.0f}MB）")
+            mm_log(f"画風 {lid}（{meta.get('name') or ''}）をドライブに保存しました: {dst}（{os.path.getsize(src) / 1e6:.0f}MB）")
             return True
         except Exception as e:
             last = e
@@ -2310,6 +2364,7 @@ def save_lora_to_drive(lid: str, meta: Dict[str, Any]) -> bool:
             traceback.print_exc()
             time.sleep(3 * (attempt + 1))
     LORA_SAVE_ERR[lid] = f"ドライブに書き込めませんでした（{type(last).__name__}: {str(last)[:120]}）"
+    mm_log(f"画風 {lid} の保存に失敗: {LORA_SAVE_ERR[lid]}\n保存先: {LORA_DRIVE}")
     return False
 
 
@@ -2980,7 +3035,16 @@ def start_loading():
     threading.Thread(target=load_models_bg, daemon=True).start()
 
 
+def _startup_diag():
+    d = drive_check()
+    STATE["drive"] = d
+    mm_log(f"サーバー {VERSION} を起動しました。画風の保存先: {d['lora_drive'] or '（なし）'}／"
+           f"ドライブ: {'つながっている' if d['drive_mounted'] else 'つながっていない'}／"
+           f"保存先フォルダ: {'OK' if d['lora_dir_ok'] else 'NG ' + d['drive_error']}")
+
+
 if __name__ == "__main__":
+    _startup_diag()
     import uvicorn
     start_loading()
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "7860")))

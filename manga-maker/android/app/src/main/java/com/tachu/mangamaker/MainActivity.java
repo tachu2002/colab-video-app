@@ -255,6 +255,18 @@ public class MainActivity extends Activity {
             }
         }
 
+        /** 文字をクリップボードに入れる（エラーの文をコピーする用）。 */
+        @JavascriptInterface
+        public String writeClipboard(final String text) {
+            runOnUiThread(() -> {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("漫画メーカー", text));
+                } catch (Exception ignored) { }
+            });
+            return "ok";
+        }
+
         /** クリップボードの文字を返す（Colab のアドレスの貼り付け用）。 */
         @JavascriptInterface
         public String readClipboard() {
