@@ -22,12 +22,10 @@ def code(text, form=False):
 
 CELL1 = r'''
 #@title ① 設定とGoogleドライブ（アプリに状態を知らせる準備）
-SD_MODEL = "cagliostrolab/animagine-xl-4.0"  #@param {type:"string"}
 #@markdown 空欄のままなら GPU に合わせて自動で選びます（L4: Qwen3-VL-8B／T4: Qwen3-VL-4B）
 LLM_MODEL = ""  #@param {type:"string"}
 import os, json, time, threading, datetime, subprocess
 from IPython.display import display, HTML
-os.environ["MANGA_SD_ID"] = SD_MODEL
 os.environ["MANGA_LLM_ID"] = LLM_MODEL
 
 from google.colab import drive

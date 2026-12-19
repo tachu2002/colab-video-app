@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "1.7.0"
+VERSION = "1.9.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
@@ -37,16 +37,13 @@ LLM_ID = os.environ.get("MANGA_LLM_ID", "")
 LLM_BIG = "Qwen/Qwen3-VL-8B-Instruct"
 LLM_SMALL = "Qwen/Qwen3-VL-4B-Instruct"
 VAE_FIX = "madebyollin/sdxl-vae-fp16-fix"
-# もとの画像モデル（アプリから切り替えられる）。quality は品質タグ（モデルごとに合言葉が違う）
+# もとの画像モデル。本人の希望で Illustrious XL だけを使う（絵柄の癖が少なく、学習した画風が出やすい）。
+# quality は品質タグ
 SD_MODELS = {
-    "animagine": {"id": "cagliostrolab/animagine-xl-4.0", "name": "Animagine XL 4.0",
-                  "quality": "masterpiece, high score, great score, absurdres"},
     "illustrious": {"id": "OnomaAIResearch/Illustrious-xl-early-release-v0", "name": "Illustrious XL 0.1",
                     "quality": "masterpiece, best quality, absurdres"},
 }
-SD_KEY = os.environ.get("MANGA_SD_MODEL", "animagine")
-if SD_KEY not in SD_MODELS:
-    SD_KEY = "animagine"
+SD_KEY = "illustrious"
 SD_ID = os.environ.get("MANGA_SD_ID", SD_MODELS[SD_KEY]["id"])
 
 
@@ -555,47 +552,6 @@ class Models:
             self.pipe.enable_model_cpu_offload()
             self.on_gpu = "both"
 
-    def switch_sd(self, key: str, tr: Tracker):
-        """もとの画像モデルを入れ替える。失敗したら元のモデルに戻す。"""
-        global SD_ID, SD_KEY
-        new_id = SD_MODELS[key]["id"]
-        old_key, old_id = SD_KEY, SD_ID
-        tr.stage("dl", "モデルを調べています")
-        try:
-            plan = hf_download_plan(only_sd=new_id)
-            missing = sum(p["missing"] for p in plan)
-            tr.set_prior("dl", missing / 120e6 + 2)
-            if missing:
-                tr.stage("dl", f"モデルをダウンロード中（0 / {missing / 1e9:.1f}GB）")
-                hf_download(plan, tr)
-        except Exception as e:
-            raise RuntimeError(f"{SD_MODELS[key]['name']} をダウンロードできませんでした（{e}）")
-        # 古いモデルを先に手放す（T4 は CPU のメモリが少ないので、2つ同時には持てない）
-        try:
-            self.pipe.remove_all_hooks()
-        except Exception:
-            pass
-        self.pipe = None
-        self.compel = None
-        self.adapters = set()
-        self.on_gpu = "llm" if self.profile == "large" and self.llm is not None and self.on_gpu == "llm" else None
-        self._empty()
-        err = None
-        try:
-            self.pipe = self.build_sd(new_id, tr)
-            SD_ID, SD_KEY = new_id, key
-        except Exception as e:
-            err = e
-            log(f"モデルを切り替えられなかったので元に戻します: {e}")
-            self.pipe = self.build_sd(old_id, tr)
-            SD_ID, SD_KEY = old_id, old_key
-        tr.stage("to_gpu", "GPUに載せています")
-        self._place_sd()
-        self._make_compel()
-        STATE["sd_key"] = SD_KEY
-        if err:
-            raise RuntimeError(f"{SD_MODELS[key]['name']} を読み込めなかったので、元のモデルに戻しました（{err}）")
-
     def _make_compel(self):
         try:
             from compel import Compel, ReturnedEmbeddingsType
@@ -750,7 +706,7 @@ class Models:
 
     def set_ip_scale(self, mode: str, strength: float):
         """アプリの「効き具合」(0.3〜1.5) を IP-Adapter の強さに変える。
-        Animagine は自分の絵柄が強いので、画風の層には 1.0 を超える強さをかける。"""
+        画風の層には 1.0 を超える強さもかけられる。"""
         s = float(max(0.0, min(1.5, strength)))
         # 強くしすぎると参考画像の中身（人物の向きや場面）まで写り、あらすじどおりの絵にならない
         if mode == "style":  # InstantStyle：画風の層だけ（構図・キャラの形は写さない）
@@ -2056,44 +2012,6 @@ def tags_job(req: TagsReq):
     return {"job_id": job["id"]}
 
 
-class ModelReq(BaseModel):
-    key: str
-
-
-@app.post("/model")
-def switch_model(req: ModelReq):
-    """もとの画像モデルを切り替える（初回はダウンロードに数分かかる）。"""
-    require_ready()
-    if req.key not in SD_MODELS:
-        raise HTTPException(400, "そのモデルは選べません")
-    job = new_job("model")
-
-    def fn(job):
-        global SD_KEY, SD_ID
-        tr = job_tracker(job)
-        job["_tracker"] = tr
-        if req.key == SD_KEY:
-            tr.close("完了")
-            return {"sd_key": SD_KEY}
-        for k, sec in (("dl", 2), ("load_sd", sp("load_sd")), ("load_ipa", sp("load_ipa")), ("to_gpu", sp("to_gpu"))):
-            tr.add(k, sec)
-        if MOCK:
-            for k in ("dl", "load_sd", "load_ipa", "to_gpu"):
-                tr.stage(k, {"dl": "モデルをダウンロード中", "load_sd": "画像モデルを読み込み中",
-                             "load_ipa": "画風参照モデルを読み込み中", "to_gpu": "GPUに載せています"}[k])
-                mock_sleep(0.3, tr, 2)
-            SD_KEY, SD_ID = req.key, SD_MODELS[req.key]["id"]
-            MODELS.adapters = set()
-        else:
-            MODELS.switch_sd(req.key, tr)
-        log(f"画像モデルを {SD_MODELS[SD_KEY]['name']} にしました")
-        tr.close("完了")
-        return {"sd_key": SD_KEY}
-
-    run_job(job, fn)
-    return {"job_id": job["id"]}
-
-
 @app.post("/panel_job")
 def panel_job(req: PanelReq):
     """1コマ描く（ジョブとして受け付け、進み具合を /job/{id} で返す）。"""
@@ -2131,7 +2049,7 @@ class LoraReq(BaseModel):
     ref_id: str
     name: str = ""  # ドライブに残すときの名前
     steps: int = 0  # 0 = おまかせ
-    max_samples: int = 0  # 0 = おまかせ
+    max_samples: int = 0  # 学習に使う枚数の上限（0 = おまかせ：L4 160枚・T4 110枚。最大300枚）
 
 
 class LoraLoadReq(BaseModel):
@@ -2446,11 +2364,14 @@ def lora_train(req: LoraReq):
     large = (STATE["profile"] == "large") or MOCK
     cap_side = 1024 if large else 832
     # 説明を付ける候補の数（コマ全体・顔のアップ・顔から切った上半身）
-    cap_n = {"panel": 110, "face": 130, "upper": 60} if large else {"panel": 70, "face": 80, "upper": 40}
+    k = max(40, min(300, int(req.max_samples or 0))) if req.max_samples else (160 if large else 110)
+    # 選ぶ枚数より多めに候補を作る（説明を付けたあと、文字だけのコマや見間違いの顔は外すため）
+    cap_n = {"panel": int(k * 0.65) + 10, "face": int(k * 0.75) + 10, "upper": int(k * 0.3) + 5}
     n_cap = sum(cap_n.values())
     per = 6 if large else 4
-    k = req.max_samples or (160 if large else 110)
     lim_panels, lim_faces = (1500, 2500) if large else (900, 1200)
+    if k > 160:  # 枚数を増やすときは、候補を探す範囲も広げる
+        lim_panels, lim_faces = int(lim_panels * k / 160), int(lim_faces * k / 160)
     job = new_job("lora")
     lid = "s" + uuid.uuid4().hex[:8]
 
@@ -2470,7 +2391,7 @@ def lora_train(req: LoraReq):
         tr = job_tracker(job)
         job["_tracker"] = tr
         est_crops = n_pages * 7
-        steps0 = req.steps or (1800 if large else 1100)
+        steps0 = req.steps or (min(3000, k * 12) if large else min(2000, k * 10))
         pri = lora_prior(STATE["profile"] or "small", est_crops, n_cap, steps0, per)
         for key in ("crop", "caption", "prep", "train", "save"):
             tr.add(key, pri[key])
@@ -2594,9 +2515,9 @@ def lora_train(req: LoraReq):
         if req.steps:
             steps = req.steps
         elif large:
-            steps = int(max(800, min(2000, len(samples) * 12)))
+            steps = int(max(800, min(3000, len(samples) * 12)))
         else:
-            steps = int(max(600, min(1300, len(samples) * 10)))
+            steps = int(max(600, min(2000, len(samples) * 10)))
         tr.set_prior("train", steps * sp("lora_step"))
         thumbs = []
         for kd, m in (("face", 4), ("upper", 4), ("full", 4), ("scene", 2)):
@@ -2664,7 +2585,7 @@ def lora_train(req: LoraReq):
 
     run_job(job, fn)
     total = sum(lora_prior(STATE["profile"] or "small", n_pages * 7, n_cap,
-                           (1800 if large else 1100), per).values())
+                           (min(3000, k * 12) if large else min(2000, k * 10)), per).values())
     return {"job_id": job["id"], "estimate": round(total + (0 if large else sp("load_llm")), 1)}
 
 
