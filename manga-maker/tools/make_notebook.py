@@ -22,7 +22,7 @@ def code(text, form=False):
 
 CELL1 = r'''
 #@title ① 設定とGoogleドライブ（アプリに状態を知らせる準備）
-#@markdown 空欄のままなら GPU に合わせて自動で選びます（L4: Qwen3-VL-8B／T4: Qwen3-VL-4B）
+#@markdown 空欄のままなら GPU に合わせて自動で選びます（画像を読むモデル L4: Qwen3-VL-8B／T4: Qwen3-VL-4B。お話を考えるモデル L4: Qwen3-14B／T4: Qwen3-8B）
 LLM_MODEL = ""  #@param {type:"string"}
 import os, json, time, threading, datetime, subprocess
 from IPython.display import display, HTML

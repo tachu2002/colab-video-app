@@ -29,13 +29,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "1.9.0"
+VERSION = "2.0.0"
 MOCK = os.environ.get("MANGA_MOCK", "0") == "1"
 MOCK_SPEED = float(os.environ.get("MANGA_MOCK_SPEED", "1"))  # モックの待ち時間の倍率
 # 空欄なら GPU に合わせて自動選択（L4/A100: 8B、T4: 4B を4bit化）
 LLM_ID = os.environ.get("MANGA_LLM_ID", "")
 LLM_BIG = "Qwen/Qwen3-VL-8B-Instruct"
 LLM_SMALL = "Qwen/Qwen3-VL-4B-Instruct"
+# お話・ネーム・絵の指示を考える言語モデル（文章専用で、画像を読むモデルより大きい）。
+# L4: Qwen3-14B（4bit）／T4: Qwen3-8B（4bit）。読めなければ画像を読むモデルで代わりに考える
+PLANNER_ID = os.environ.get("MANGA_PLANNER_ID", "")
+PLANNER_BIG = "unsloth/Qwen3-14B-bnb-4bit"
+PLANNER_SMALL = "unsloth/Qwen3-8B-bnb-4bit"
 VAE_FIX = "madebyollin/sdxl-vae-fp16-fix"
 # もとの画像モデル。本人の希望で Illustrious XL だけを使う（絵柄の癖が少なく、学習した画風が出やすい）。
 # quality は品質タグ
@@ -68,6 +73,7 @@ BASE_NEG = (
 QUALITY = "masterpiece, high score, great score, absurdres"
 STYLE_WEIGHT = 1.0  # 画風タグの重み（強すぎると、あらすじの内容より画風の言葉が勝つ）
 SCENE_WEIGHT = 1.15  # コマの内容（動作・物・場所）のタグの重み
+COMP_WEIGHT = 1.3  # 構図（アップ・全身・あおりなど）のタグの重み
 MONO_TAGS = "monochrome, greyscale, manga, screentone, lineart, ink"
 
 # 処理時間の目安（実測で置き換わる）。large = L4 など、small = T4 など
@@ -396,6 +402,8 @@ def hf_download_plan(only_sd: Optional[str] = None) -> List[Dict[str, Any]]:
                                    "sdxl_models/" + IPA_WEIGHT)),
         (LLM_ID, lambda f: "/" not in f and not f.endswith(BAD_EXT)),
         ]
+        if PLANNER_ID:
+            wants.append((PLANNER_ID, lambda f: "/" not in f and not f.endswith(BAD_EXT)))
     plan = []
     for repo, pred in wants:
         files = [(f, s) for f, s in siblings(repo) if pred(f)]
@@ -458,6 +466,8 @@ class Models:
         self.on_gpu = None  # "llm" / "sd" / "both" / None
         self.profile = "large"
         self.adapters = set()  # 学習済みの LoRA
+        self.planner = None  # お話・ネーム用の言語モデル（4bit、使うときに読み込む）
+        self.ptok = None
 
     def load(self, tr: Tracker):
         global LLM_ID
@@ -475,6 +485,9 @@ class Models:
         STATE["default_steps"] = 28 if self.profile == "large" else 24
         if not LLM_ID:
             LLM_ID = LLM_BIG if self.profile == "large" else LLM_SMALL
+        global PLANNER_ID
+        if not PLANNER_ID:
+            PLANNER_ID = PLANNER_BIG if self.profile == "large" else PLANNER_SMALL
         for k in ("load_sd", "load_ipa", "load_llm", "to_gpu"):
             tr.set_prior(k, sp(k))
         log(f"GPU: {STATE['gpu']} / 構成: {self.profile} / 言語モデル: {LLM_ID}")
@@ -580,7 +593,76 @@ class Models:
             return 0.0
         return sp("swap")
 
+    # ---------------- お話・ネーム用の言語モデル
+    def drop_planner(self):
+        if self.planner is not None:
+            self.planner = None
+            self._empty()
+
+    def use_planner(self) -> bool:
+        """文章だけの仕事を大きい言語モデルで行う準備。使えないときは False。"""
+        if MOCK or not PLANNER_ID or STATE.get("planner_error"):
+            return False
+        if self.planner is not None:
+            return True
+        import torch
+        from transformers import AutoTokenizer, AutoModelForCausalLM
+        if self.profile == "large":
+            if self.on_gpu == "llm":  # 画像を読むモデルは CPU に戻す（画像モデルは後で必要なときに載せる）
+                self.llm.to("cpu")
+                self.on_gpu = None
+        else:
+            self.llm = None  # T4：4bit の画像を読むモデルを手放す（画像を読むときに読み直す）
+        self._empty()
+        try:
+            log(f"お話・ネーム用の言語モデルを読み込み中（{PLANNER_ID.split('/')[-1]}）")
+            self.ptok = AutoTokenizer.from_pretrained(PLANNER_ID)
+            dtype = torch.bfloat16 if self.profile == "large" else torch.float16
+            self.planner = AutoModelForCausalLM.from_pretrained(
+                PLANNER_ID, torch_dtype=dtype, device_map={"": 0}, low_cpu_mem_usage=True)
+            if self.profile != "large":  # T4 は bfloat16 が苦手なので計算を float16 に
+                for m in self.planner.modules():
+                    if hasattr(m, "compute_dtype"):
+                        m.compute_dtype = torch.float16
+            self.planner.eval()
+            STATE["planner"] = PLANNER_ID
+            return True
+        except Exception as e:
+            log(f"お話・ネーム用の言語モデルを使えないので、画像を読むモデルで考えます: {e}")
+            STATE["planner_error"] = str(e)[:200]
+            self.planner = None
+            self._empty()
+            return False
+
+    def _chat_planner(self, text: str, max_new_tokens: int, temperature: float,
+                      on_tokens: Optional[Callable[[int], None]]) -> str:
+        import torch
+        msgs = [{"role": "user", "content": text}]
+        try:
+            prompt = self.ptok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+                                                   enable_thinking=False)
+        except TypeError:
+            prompt = self.ptok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        inputs = self.ptok(prompt, return_tensors="pt").to("cuda")
+        counter = TokenCounter(on_tokens)
+        t0 = time.time()
+        with torch.inference_mode():
+            out = self.planner.generate(
+                **inputs, max_new_tokens=max_new_tokens,
+                do_sample=temperature > 0, temperature=max(temperature, 0.01),
+                top_p=0.8, top_k=20, repetition_penalty=1.05, streamer=counter,
+            )
+        dt = time.time() - t0
+        if counter.n > 60 and dt > 1:
+            prof = SPEED[self.profile]
+            prof["tok"] = 0.6 * prof["tok"] + 0.4 * (counter.n / dt)
+        text_out = self.ptok.decode(out[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        return re.sub(r"<think>.*?</think>", "", text_out, flags=re.S).strip()
+
     def use_llm(self):
+        if not MOCK and self.planner is not None:
+            # 画像を読むモデルを載せる場所を空ける（お話用のモデルは次に使うときに読み直す）
+            self.drop_planner()
         if not MOCK and self.llm is None:
             self.reload_llm()
         if MOCK or self.profile != "large" or self.on_gpu == "llm":
@@ -603,6 +685,8 @@ class Models:
              max_new_tokens: int = 1500, temperature: float = 0.7,
              on_tokens: Optional[Callable[[int], None]] = None, max_side: int = 896) -> str:
         import torch
+        if not images and self.use_planner():
+            return self._chat_planner(text, max_new_tokens, temperature, on_tokens)
         self.use_llm()
         content = []
         for im in images or []:
@@ -819,6 +903,7 @@ class Models:
         if small:
             # T4：4bitの言語モデルはCPUに移せないので一度手放し、部品の出し入れも止める
             self.llm = None
+            self.planner = None
             pipe.remove_all_hooks()
             pipe.to("cpu")
             self._empty()
@@ -826,6 +911,7 @@ class Models:
             pipe.text_encoder.to(dev)
             pipe.text_encoder_2.to(dev)
         else:
+            self.drop_planner()  # L4：学習のあいだはお話用のモデルも手放す
             self.use_sd()
         unet, vae = pipe.unet, pipe.vae
         try:
@@ -956,11 +1042,19 @@ class Models:
             from diffusers.utils import convert_state_dict_to_diffusers
             from diffusers import StableDiffusionXLPipeline
             sd = convert_state_dict_to_diffusers(get_peft_model_state_dict(unet, adapter_name=lid))
+            sd = {k: v.detach().to("cpu").contiguous() for k, v in sd.items()}
             os.makedirs(LORA_DIR, exist_ok=True)
-            StableDiffusionXLPipeline.save_lora_weights(LORA_DIR, unet_lora_layers=sd,
-                                                        weight_name=f"{lid}.safetensors", safe_serialization=True)
+            try:
+                StableDiffusionXLPipeline.save_lora_weights(LORA_DIR, unet_lora_layers=sd,
+                                                            weight_name=f"{lid}.safetensors", safe_serialization=True)
+            except Exception as e:
+                # 保存の関数が使えないときは、同じ形（unet. を頭に付けた名前）で直接書く
+                log(f"LoRAの保存を別の方法でやり直します: {e}")
+                from safetensors.torch import save_file
+                save_file({("unet." + k if not k.startswith("unet.") else k): v for k, v in sd.items()},
+                          os.path.join(LORA_DIR, f"{lid}.safetensors"))
         except Exception as e:
-            log(f"LoRAファイルの保存を省略: {e}")
+            log(f"LoRAファイルを保存できませんでした: {e}")
         log(f"LoRA {lid}: {steps}ステップ・{time.time() - t0:.0f}秒で学習")
 
 
@@ -1227,6 +1321,11 @@ PAGE_PROMPT = """あなたはプロの漫画家です。次の{unit}のネーム
 - コマは読む順に並べる。各コマに構図（ロング・アップ・あおりなど）と動きを具体的に。
 - セリフは日本語で短く自然に（1つの吹き出しは25文字以内）。人物ごとの口調を守る。セリフがないコマがあってもよい。
 - "shot_ja" には、そのコマに描くもの（誰が・何をしている・何を持っている・どこで・どんな表情・構図）を具体的に書く。あらすじの出来事がきちんと絵で分かるように。
+- 構図は話の流れで選ぶ。場面の始まりは "long shot" で場所を見せる、会話は "bust" や "waist"、感情の山場は "close-up"、動きは "full body"。同じ構図を続けすぎない。
+- "shot" は次のどれか：extreme close-up / close-up / bust / waist / full body / long shot / extreme long shot
+- "angle" は次のどれか：eye level / from above / from below / from side / from behind / dutch angle / pov
+- "cast" は写る人物ごとに、英語で "action"（何をしているか 例: running toward the camera, holding a letter）と "expression"（表情 例: teary eyes, angry, smiling）。人物がいないコマは空。
+- "background"（場所を英語で 例: school rooftop, chain-link fence）、"time"（時間帯と天気 例: sunset, rain）、"props"（大事な物 例: umbrella, smartphone）も書く。
 - "prompt" は shot_ja の内容を、画像生成用の英語Danbooruタグ 10〜25個に直したもの。順番は 人数（1girl, 2boys など）→ 動作・ポーズ（running, eating, hugging など）→ 持ち物・周りの物 → 場所・背景 → 時間帯・天気 → 表情 → 構図（close-up, cowboy shot, full body, from above など）。shot_ja に書いたことは全部タグにする。髪の色・服・画風・品質のタグは書かない。
 - "size" は large / medium / small。見せ場は large。
 - "kind" は speech（会話）/ thought（心の声）/ narration（ナレーション）/ shout（叫び）。
@@ -1238,6 +1337,12 @@ PAGE_PROMPT = """あなたはプロの漫画家です。次の{unit}のネーム
     {{
       "size": "medium",
       "shot_ja": "構図と内容の説明（日本語）",
+      "shot": "waist",
+      "angle": "from side",
+      "cast": [{{"name": "人物名", "action": "eating a sandwich, sitting at a desk", "expression": "smiling"}}],
+      "background": "classroom, window",
+      "time": "afternoon, sunlight",
+      "props": "lunch box",
       "characters": ["登場する人物名"],
       "prompt": "2girls, sitting, desk, eating, holding sandwich, lunch box, classroom, window, afternoon, sunlight, smiling, open mouth, upper body, from side",
       "dialogue": [{{"speaker": "人物名", "kind": "speech", "text": "セリフ"}}],
@@ -1260,7 +1365,8 @@ TAGS_PROMPT = """次の漫画のコマを、画像生成AI（Danbooruタグで�
 
 # ルール
 - 1コマにつき英語のDanbooruタグを10〜25個、カンマ区切りで。
-- 順番は 人数（1girl, 2boys, no humans など）→ 動作・ポーズ → 持ち物・周りの物 → 場所・背景 → 時間帯・天気 → 表情 → 構図（close-up, upper body, cowboy shot, full body, from above など）。
+- 順番は 人数（1girl, 2boys, no humans など）→ 動作・ポーズ → 持ち物・周りの物 → 場所・背景 → 時間帯・天気 → 表情 → 構図（close-up, upper body, cowboy shot, full body, wide shot, from above, from below など）。
+- 構図のタグは必ず1つ以上入れる。内容の説明に構図（アップ・全身・ロング・あおり・俯瞰など）があれば、それに合わせる。
 - 内容に書いてあることは全部タグにする。セリフから分かる状況（泣いている、怒っている、走っているなど）も入れる。書いていないものは足さない。
 - Danbooruに無いものは短い英語でよい（例: holding ramen bowl, train station platform）。
 - 髪の色・服・画風・白黒・品質のタグは書かない。
@@ -1430,6 +1536,7 @@ def health():
         "mock": MOCK,
         "version": VERSION,
         "llm": LLM_ID,
+        "planner": (PLANNER_ID if not STATE.get("planner_error") else ""),
         "sd": SD_ID,
         "sd_key": SD_KEY,
         "sd_models": {k: v["name"] for k, v in SD_MODELS.items()},
@@ -1757,7 +1864,7 @@ def plan(req: PlanReq):
                 unit=page_unit, title=title, synopsis=req.synopsis,
                 style_ja=req.style_ja or "指定なし", direction=direction, chars=chars, prev=prev,
                 no=i + 1, total=len(units), summary=u.get("summary", ""), n_panels=n_panels),
-                max_new_tokens=350 * n_panels + 200,
+                max_new_tokens=480 * n_panels + 200,
                 on_tokens=lambda k: tr.update(min(0.98, k / expect)))
             panels = normalize_panels(data.get("panels") or [], n_panels if yonkoma else None)
             # 英語タグが足りない・日本語が混じったコマは、内容の説明から作り直す
@@ -1776,6 +1883,43 @@ def plan(req: PlanReq):
 
     run_job(job, fn)
     return {"job_id": job["id"]}
+
+
+SHOT_TAGS = {
+    "extreme close-up": "extreme close-up, face focus", "close-up": "close-up, portrait",
+    "bust": "upper body", "waist": "cowboy shot", "full body": "full body",
+    "long shot": "wide shot, full body", "extreme long shot": "very wide shot, scenery",
+}
+ANGLE_TAGS = {"from above": "from above", "from below": "from below", "from side": "from side",
+              "from behind": "from behind", "dutch angle": "dutch angle", "pov": "pov"}
+COMPOSITION_TAGS = {t.strip() for v in list(SHOT_TAGS.values()) + list(ANGLE_TAGS.values()) for t in v.split(",")} | {
+    "close-up", "portrait", "upper body", "cowboy shot", "full body", "wide shot", "very wide shot",
+    "from above", "from below", "from side", "from behind", "dutch angle", "pov", "face focus", "profile"}
+
+
+def merge_composition(p: Dict[str, Any]) -> str:
+    """ネームの構図の項目（shot・angle・cast など）から絵の指示を組み立て、言語モデルのタグと合わせる。"""
+    parts: List[str] = []
+    cast = [c for c in (p.get("cast") or []) if isinstance(c, dict)]
+    for c in cast:
+        for key in ("action", "expression"):
+            v = str(c.get(key, "")).strip()
+            if v:
+                parts.append(v)
+    for key in ("props", "background", "time"):
+        v = str(p.get(key, "") or "").strip()
+        if v:
+            parts.append(v)
+    shot = str(p.get("shot", "") or "").strip().lower()
+    angle = str(p.get("angle", "") or "").strip().lower()
+    if shot in SHOT_TAGS:
+        parts.append(SHOT_TAGS[shot])
+    if angle in ANGLE_TAGS:
+        parts.append(ANGLE_TAGS[angle])
+    llm_tags = str(p.get("prompt", "") or "")
+    if shot in SHOT_TAGS:  # 構図の項目を優先し、食い違う構図タグは外す
+        llm_tags = ", ".join(t for t in llm_tags.split(",") if t.strip().lower() not in COMPOSITION_TAGS)
+    return clean_tags(", ".join([llm_tags] + parts))
 
 
 def normalize_panels(panels: List[Dict[str, Any]], exact: Optional[int]) -> List[Dict[str, Any]]:
@@ -1799,7 +1943,7 @@ def normalize_panels(panels: List[Dict[str, Any]], exact: Optional[int]) -> List
             chars = [c.strip() for c in chars.split(",") if c.strip()]
         out.append({"size": size, "shot_ja": str(p.get("shot_ja", "")),
                     "characters": [str(c) for c in chars],
-                    "prompt": str(p.get("prompt", "")), "dialogue": dlg,
+                    "prompt": merge_composition(p), "dialogue": dlg,
                     "sfx": str(p.get("sfx", "") or "")})
     if exact:
         while len(out) < exact:
@@ -1881,8 +2025,17 @@ def build_prompt(req: PanelReq) -> str:
     if genders and not re.search(r"\b\d\+?(girl|boy|other)s?\b", scene):
         parts.append(", ".join(dict.fromkeys(genders)))
     if scene:
-        # コマの内容（何をしているか・何があるか・どこか）を前に置き、少し強める
-        parts.append(f"({re.sub(r'[()]', '', scene)}){SCENE_WEIGHT}" if MODELS.compel is not None else scene)
+        # コマの内容（何をしているか・何があるか・どこか）を前に置き、少し強める。構図のタグはさらに強める
+        tags = [t.strip() for t in re.sub(r"[()]", "", scene).split(",") if t.strip()]
+        comp = [t for t in tags if t.lower() in COMPOSITION_TAGS]
+        rest = [t for t in tags if t.lower() not in COMPOSITION_TAGS]
+        if MODELS.compel is not None:
+            if rest:
+                parts.append(f"({', '.join(rest)}){SCENE_WEIGHT}")
+            if comp:
+                parts.append(f"({', '.join(comp)}){COMP_WEIGHT}")
+        else:
+            parts.append(", ".join(rest + comp))
     parts.extend(appear)
     if req.lora_id:
         # 学習した画風を使うときは、学習したときの説明と同じ形にそろえる。
@@ -2082,23 +2235,39 @@ def lora_saved_meta(lid: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+LORA_SAVE_ERR: Dict[str, str] = {}  # 保存できなかった理由（画風ごと）
+
+
 def save_lora_to_drive(lid: str, meta: Dict[str, Any]) -> bool:
-    """学習した画風をドライブに残す（次に Colab を起動したときも選んで使える）。"""
+    """学習した画風をドライブに残す（次に Colab を起動したときも選んで使える）。
+    できなかったときは理由を LORA_SAVE_ERR に残す。"""
     if not LORA_DRIVE:
+        LORA_SAVE_ERR[lid] = "Googleドライブがつながっていません（ノートブックを最初から実行し、ドライブの許可を出してください）"
         return False
-    try:
-        import shutil
-        os.makedirs(LORA_DRIVE, exist_ok=True)
-        src = os.path.join(LORA_DIR, f"{lid}.safetensors")
-        dst = os.path.join(LORA_DRIVE, f"{lid}.safetensors")
-        shutil.copyfile(src, dst + ".part")
-        os.replace(dst + ".part", dst)
-        with open(lora_meta_path(lid), "w", encoding="utf-8") as f:
-            json.dump(meta, f, ensure_ascii=False)
-        return True
-    except Exception as e:
-        log(f"ドライブへの保存に失敗: {e}")
+    src = os.path.join(LORA_DIR, f"{lid}.safetensors")
+    if not os.path.exists(src) or os.path.getsize(src) == 0:
+        LORA_SAVE_ERR[lid] = "学習した画風のファイルを作れませんでした"
         return False
+    import shutil
+    last = None
+    for attempt in range(3):  # ドライブは一時的に書けないことがあるので、少し待って何度か試す
+        try:
+            os.makedirs(LORA_DRIVE, exist_ok=True)
+            dst = os.path.join(LORA_DRIVE, f"{lid}.safetensors")
+            shutil.copyfile(src, dst)  # 名前の付け替え（rename）はドライブで失敗することがあるので直接書く
+            if os.path.getsize(dst) != os.path.getsize(src):
+                raise OSError("書き込んだファイルの大きさが合いません")
+            with open(lora_meta_path(lid), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False)
+            LORA_SAVE_ERR.pop(lid, None)
+            log(f"ドライブに保存しました: {meta.get('name') or lid}（{os.path.getsize(src) / 1e6:.0f}MB）")
+            return True
+        except Exception as e:
+            last = e
+            log(f"ドライブへの保存に失敗（{attempt + 1}回目）: {e}")
+            time.sleep(3 * (attempt + 1))
+    LORA_SAVE_ERR[lid] = f"ドライブに書き込めませんでした（{type(last).__name__}: {str(last)[:120]}）"
+    return False
 
 
 def ensure_lora(lid: str):
@@ -2176,7 +2345,8 @@ def find_faces(img: Image.Image) -> List[tuple]:
         g = g.resize((max(1, int(W * s)), max(1, int(H * s))), Image.BILINEAR)
     a = cv2.equalizeHist(np.asarray(g, dtype=np.uint8))
     m = max(24, int(min(a.shape) * 0.04))
-    found = det.detectMultiScale(a, scaleFactor=1.08, minNeighbors=4, minSize=(m, m))
+    m = max(20, int(min(a.shape) * 0.03))
+    found = det.detectMultiScale(a, scaleFactor=1.05, minNeighbors=3, minSize=(m, m))
     return [(x / s, y / s, (x + w) / s, (y + h) / s) for (x, y, w, h) in (found if len(found) else [])]
 
 
@@ -2194,14 +2364,14 @@ def face_boxes(page: Image.Image, panels: List[tuple]) -> List[tuple]:
     for f in find_faces(page):
         x0, y0, x1, y1 = f
         fw = x1 - x0
-        if fw < 56:  # 小さすぎる顔は学習に使えない
+        if fw < 44:  # 小さすぎる顔は学習に使えない
             continue
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         lim = next((p for p in panels if p[0] <= cx <= p[2] and p[1] <= cy <= p[3]), (0, 0, W, H))
         # 顔のアップ：顔の幅の約2.3倍の正方形（少し下寄せ）
         side = fw * 2.3
         fb = _clip_box((cx - side / 2, cy - side * 0.45, cx + side / 2, cy + side * 0.55), lim)
-        if min(fb[2] - fb[0], fb[3] - fb[1]) >= 140:
+        if min(fb[2] - fb[0], fb[3] - fb[1]) >= 110:
             out.append(("face", tuple(int(v) for v in fb)))
         # 上半身：顔の幅の約4.2倍×5.5倍（コマが十分大きいときだけ）
         ub = _clip_box((cx - fw * 2.1, y0 - fw * 0.7, cx + fw * 2.1, y0 + fw * 4.8), lim)
@@ -2320,8 +2490,8 @@ def fit_crop(img: Image.Image, bw: int, bh: int) -> Image.Image:
 
 
 def choose_samples(items: List[Dict[str, Any]], k: int) -> List[Dict[str, Any]]:
-    """顔を多めに（顔3.5・上半身3・全身2.5）、背景を1割ほど混ぜて選ぶ。"""
-    want = {"face": 0.35, "upper": 0.30, "full": 0.25, "scene": 0.10}
+    """顔を多めに（顔4・上半身3・全身2）、背景を1割ほど混ぜて選ぶ。"""
+    want = {"face": 0.40, "upper": 0.30, "full": 0.20, "scene": 0.10}
     pools = {kd: [it for it in items if it["kind"] == kd] for kd in want}
     for p in pools.values():
         random.Random(7).shuffle(p)
@@ -2458,7 +2628,8 @@ def lora_train(req: LoraReq):
                 f = torch.cat(feats)
                 keep = []
                 for i in range(f.shape[0]):
-                    if keep and float((f[keep] @ f[i]).max()) > (0.965 if key == "face" else 0.96):
+                    # 同じ人物の顔はよく似るので、顔は「ほぼ同じ絵（使い回し）」だけを除く
+                    if keep and float((f[keep] @ f[i]).max()) > (0.99 if key == "face" else 0.96):
                         continue
                     keep.append(i)
                 pick = farthest_points(f[keep], cap_n[key])
@@ -2504,6 +2675,8 @@ def lora_train(req: LoraReq):
                     continue
                 if hints[gi * per + j] != "panel" and kind == "scene":
                     continue  # 顔ではなかった（見間違い）
+                if hints[gi * per + j] == "face" and kind == "upper":
+                    kind = "face"  # 顔のまわりを切ったものは、首や肩が写っていても顔として扱う
                 tags = re.sub(r"\s+", " ", str(it.get("tags", ""))).strip(" ,")
                 items.append({"box": b, "kind": kind, "tags": tags})
             tr.update(min(1.0, (gi + 1) / len(groups)),
@@ -2577,10 +2750,11 @@ def lora_train(req: LoraReq):
         saved = save_lora_to_drive(lid, meta)
         LORAS[lid] = {k: v for k, v in meta.items() if k not in ("thumbs", "sample")}
         LORAS[lid]["file"] = os.path.join(LORA_DIR, f"{lid}.safetensors")
+        LORAS[lid]["_meta"] = meta  # あとで「ドライブに保存し直す」ときに使う
         tr.close("完了")
         return {"lora_id": lid, "name": name, "trigger": LORA_TRIGGER, "steps": steps, "base": SD_KEY, "samples": len(samples),
                 "pages": n_pages, "panels": len(boxes), "counts": counts, "faces_found": n_found_faces,
-                "thumbs": thumbs, "saved": saved,
+                "thumbs": thumbs, "saved": saved, "save_error": LORA_SAVE_ERR.get(lid, ""),
                 "sample": image_to_b64(shrink(sample_img, 768), "JPEG", 88)}
 
     run_job(job, fn)
@@ -2600,11 +2774,26 @@ def lora_list():
             m["saved"] = True
             out[lid] = m
     for lid, L in LORAS.items():
-        m = out.get(lid) or {k: v for k, v in L.items() if k != "file"}
+        m = out.get(lid) or {k: v for k, v in L.items() if k not in ("file", "_meta")}
         m["loaded"] = True
         out[lid] = m
     items = sorted(out.values(), key=lambda m: -float(m.get("created") or 0))
     return {"loras": items, "drive": bool(LORA_DRIVE)}
+
+
+@app.post("/lora/{lora_id}/save")
+def lora_resave(lora_id: str):
+    """ドライブに保存できなかった画風を、もう一度保存する。"""
+    L = LORAS.get(lora_id)
+    if not L:
+        raise HTTPException(410, "この画風はもうColabにありません（Colabを止めると消えます）。もう一度学習してください")
+    meta = L.get("_meta") or {k: v for k, v in L.items() if k not in ("file", "_meta")}
+    if MOCK and not os.path.exists(os.path.join(LORA_DIR, f"{lora_id}.safetensors")):
+        raise HTTPException(410, "この画風のファイルが見つかりません")
+    ok = save_lora_to_drive(lora_id, meta)
+    if not ok:
+        raise HTTPException(500, LORA_SAVE_ERR.get(lora_id, "ドライブに保存できませんでした"))
+    return {"saved": True}
 
 
 @app.post("/lora/load")

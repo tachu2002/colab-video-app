@@ -1106,6 +1106,20 @@ function loraCountsHtml(c) {
 function loraThumbsHtml(thumbs) {
   return `<div class="lthumbs">${(thumbs || []).map((t, i) => `<figure style="animation-delay:${i * 40}ms"><img alt="" src="${t.url || t.image}"><figcaption>${KIND_JA[t.kind] || ""}</figcaption></figure>`).join("")}</div>`;
 }
+async function resaveLora(btn) {
+  if (!P.lora) return;
+  btn.disabled = true; btn.textContent = "保存しています…";
+  try {
+    await http(`/lora/${P.lora.id}/save`, {}, 120000);
+    P.lora.unsaved = false; P.lora.saveError = ""; saveSoon();
+    toast("ドライブに保存しました。次からは一覧から選べます", "ok");
+    renderLora(); fetchLoraList();
+  } catch (e) {
+    P.lora.saveError = e.message; saveSoon();
+    if (e.status === 410) { P.lora.lost = true; saveSoon(); }
+    toast(e.message, "ng", 8000); renderLora();
+  }
+}
 function renderLora() {
   renderLoraEst();
   const L = P.lora, box = $("#loraResult");
@@ -1119,10 +1133,12 @@ function renderLora() {
   const changed = L.refsSig && L.refsSig !== refsSig();
   box.innerHTML = `<div class="result"><b>✓ ${esc(L.name || "学習済みの画風")}</b>（${L.samples}枚で学習・${L.pages}ページから${L.panels}コマ${L.faces_found != null ? `と顔${L.faces_found}個` : ""}を切り出し）${loraCountsHtml(L.counts || {})}
     ${changed ? `<div class="mini" style="margin-top:6px">参考画像を入れ替えました。新しい画風にするには学習し直してください。</div>` : ""}
+    ${L.unsaved ? `<div class="mini" style="margin-top:8px;color:var(--warn,#e8b04a)">ドライブにはまだ保存されていません${L.saveError ? "（" + esc(L.saveError) + "）" : ""}。Colabを止める前に保存してください。</div><button class="btn small" id="btnLoraResave" style="margin-top:6px">ドライブに保存し直す</button>` : ""}
     ${L.base && server.ok && server.info && server.info.sd_key && L.base !== server.info.sd_key ? `<div class="mini" style="margin-top:6px;color:var(--warn,#e8b04a)">この画風は「${esc(sdName(L.base))}」で学習しました。今のモデル（${esc(sdName(server.info.sd_key))}）で学習し直すと、絵柄が安定します。</div>` : ""}
     ${loraThumbsHtml(L.thumbs)}
     ${L.sample ? `<div class="mini" style="margin-top:8px">学習した画風で試しに描いた1コマ</div><img class="lsample" alt="試しに描いたコマ" src="${L.sample}">` : ""}</div>`;
   $$("#loraChips .chip").forEach(c => c.classList.toggle("on", (c.dataset.lora === "1") === !!P.useLora));
+  const rs = document.getElementById("btnLoraResave"); if (rs) rs.onclick = () => resaveLora(rs);
   $("#loraScale").value = P.loraScale; $("#loraScaleVal").textContent = Number(P.loraScale).toFixed(2);
 }
 function renderLoraPartial(part) {
@@ -1193,14 +1209,14 @@ function sdName(k) { return (server.info && server.info.sd_models && server.info
 function finishLora(res) {
   P.lora = { id: res.lora_id, name: res.name || "", samples: res.samples, pages: res.pages, panels: res.panels, faces_found: res.faces_found, steps: res.steps,
     counts: res.counts, thumbs: (res.thumbs || []).map(t => ({ kind: t.kind, url: t.image })), sample: res.sample,
-    refsSig: refsSig(), at: Date.now(), base: res.base };
+    refsSig: refsSig(), at: Date.now(), base: res.base, unsaved: res.saved === false, saveError: res.save_error || "" };
   P.useLora = true; delete $("#loraResult").dataset.partial; saveSoon(); renderLora();
   const ok = document.createElement("div"); ok.style.textAlign = "center";
   ok.innerHTML = `<svg class="check bounce" viewBox="0 0 54 54"><circle cx="27" cy="27" r="24"/><path d="M16 28l7 7 15-16"/></svg>`;
   $("#loraResult").prepend(ok);
   toast(res.saved === undefined ? "画風を覚えました。Colabが古い版なのでドライブには保存されていません。ノートブックを開き直してください"
-    : res.saved === false ? "画風を覚えました。ドライブには保存できなかったので、Colabを止めると消えます"
-    : "画風を覚えました。ドライブにも保存したので、次からは下の一覧から選べます", res.saved ? "ok" : "", 6000);
+    : res.saved === false ? `画風を覚えました。ドライブには保存できませんでした${res.save_error ? "（" + res.save_error + "）" : ""}。下の「ドライブに保存し直す」を押してください`
+    : "画風を覚えました。ドライブにも保存したので、次からは下の一覧から選べます", res.saved ? "ok" : "ng", 9000);
   $("#loraName").value = "";
   fetchLoraList();
 }
