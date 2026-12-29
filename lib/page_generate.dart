@@ -43,6 +43,8 @@ class _GeneratePageState extends State<GeneratePage> {
   String lora = '';
   double loraStrength = 0.8;
   List<String> loraOpts = [];
+  List<String> ckptOpts = [];   // ドライブから取り込み済みのチェックポイント
+  String ckptDefault = '';
   List<String> refOpts = [];
   final Map<String, double> refSel = {};
 
@@ -96,6 +98,13 @@ class _GeneratePageState extends State<GeneratePage> {
       try {
         final l = await HelperApi(st).loras();
         if (mounted) setState(() => loraOpts = l);
+      } catch (_) {}
+      try {
+        final m = await HelperApi(st).models();
+        if (mounted) setState(() {
+          ckptDefault = (m['default'] ?? '').toString();
+          ckptOpts = (m['checkpoints'] as List).map((e) => e.toString()).where((c) => c != ckptDefault).toList();
+        });
       } catch (_) {}
       try {
         final r = await HelperApi(st).refmods();
@@ -401,15 +410,29 @@ class _GeneratePageState extends State<GeneratePage> {
         label: const Text('RefModを作る・管理'),
       ),
       DropdownButtonFormField<String>(
-        value: const ['', 'pika', 'prism', 'prism_pika', 'prism_lora', 'prism_dmad'].contains(s.profile) ? s.profile : '',
-        decoration: const InputDecoration(labelText: 'モデル（先に「モデル管理」でパックを入れる）'),
+        isExpanded: true,
+        value: (s.checkpoint.isEmpty || ckptOpts.contains(s.checkpoint)) ? s.checkpoint : '',
+        decoration: const InputDecoration(labelText: 'チェックポイント（本体モデル）'),
+        items: [
+          const DropdownMenuItem(value: '', child: Text('標準①（髪・質感・音が強い）')),
+          for (final c in ckptOpts) DropdownMenuItem(value: c, child: Text(c, overflow: TextOverflow.ellipsis)),
+        ],
+        onChanged: (v) => setState(() => s.setCheckpoint(v ?? '')),
+      ),
+      Padding(
+        padding: const EdgeInsets.only(top: 2, bottom: 4),
+        child: Text(ckptOpts.isEmpty ? 'ほかの本体を使うには、下の「モデル管理」で、Googleドライブから取り込みます。' : '選べるのは、ドライブから取り込み済みのものです。', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+      ),
+      DropdownButtonFormField<String>(
+        isExpanded: true,
+        value: const ['', 'pika', 'prism_pika', 'prism', 'prism_dmad'].contains(s.profile) ? s.profile : '',
+        decoration: const InputDecoration(labelText: '生成方式（本体に合わせる）'),
         items: const [
-          DropdownMenuItem(value: '', child: Text('標準①（髪・質感・音が強い）')),
-          DropdownMenuItem(value: 'pika', child: Text('Pika H3 Flex（顔が映える・やや速い）')),
-          DropdownMenuItem(value: 'prism', child: Text('試験：PRISM INT8（8ステップ）')),
-          DropdownMenuItem(value: 'prism_pika', child: Text('試験：PRISM＋Pika 合体済み')),
-          DropdownMenuItem(value: 'prism_lora', child: Text('試験：PRISM＋PikaのLoRAを重ねる')),
-          DropdownMenuItem(value: 'prism_dmad', child: Text('試験：PRISM DMAD-PDMD')),
+          DropdownMenuItem(value: '', child: Text('標準（4ステップ・標準①向け）')),
+          DropdownMenuItem(value: 'pika', child: Text('6ステップ（Pika系・仕上げ4）')),
+          DropdownMenuItem(value: 'prism_pika', child: Text('6ステップ（PRISM＋Pika系・仕上げ3）')),
+          DropdownMenuItem(value: 'prism', child: Text('8ステップ（PRISM系・euler）')),
+          DropdownMenuItem(value: 'prism_dmad', child: Text('8ステップ（DMAD系）')),
         ],
         onChanged: (v) => setState(() => s.setProfile(v ?? '')),
       ),
@@ -423,7 +446,7 @@ class _GeneratePageState extends State<GeneratePage> {
       SwitchListTile(
         dense: true, contentPadding: EdgeInsets.zero,
         title: const Text('32B文字読み取り（標準①向け）'),
-        subtitle: const Text('標準①で画質が上がりました。Pikaでは差がほぼなく遅くなるため、Pika選択時は自動でオフになります。先に「モデル管理」でパックを入れます。', style: TextStyle(fontSize: 11)),
+        subtitle: const Text('標準①で画質が上がりました。生成方式が標準以外の時は、自動でオフになります。使うには、ドライブの「text_encoders」に入れて、「モデル管理」で取り込みます。', style: TextStyle(fontSize: 11)),
         value: s.enc32, onChanged: (v) => setState(() => s.setEnc32(v)),
       ),
       OutlinedButton.icon(

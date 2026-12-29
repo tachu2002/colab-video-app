@@ -21,7 +21,6 @@ class _ModelsPageState extends State<ModelsPage> {
   String kind = 'lora';
   Map<String, dynamic>? job;
   Map<String, dynamic> drive = {};
-  List<Map<String, dynamic>> packs = [];
   Timer? _t;
 
   HelperApi? get _api => widget.state.status == null ? null : HelperApi(widget.state.status!);
@@ -37,7 +36,6 @@ class _ModelsPageState extends State<ModelsPage> {
     if (api == null) { setState(() { loading = false; error = '先に接続してください'; }); return; }
     try {
       try { drive = await api.driveList(); } catch (_) {}
-      try { packs = await api.packs(); } catch (_) {}
       final m = await api.models();
       if (!mounted) return;
       setState(() {
@@ -56,16 +54,6 @@ class _ModelsPageState extends State<ModelsPage> {
     if (api == null || url.text.trim().isEmpty) return;
     try {
       _watch(await api.download(url.text.trim(), kind, fname.text.trim(), token.text.trim()), clear: true);
-    } catch (e) {
-      setState(() => error = e.toString());
-    }
-  }
-
-  Future<void> _installPack(String id) async {
-    final api = _api;
-    if (api == null) return;
-    try {
-      _watch(await api.installPack(id));
     } catch (e) {
       setState(() => error = e.toString());
     }
@@ -100,6 +88,8 @@ class _ModelsPageState extends State<ModelsPage> {
     }
   }
 
+  static const _kindName = {'checkpoint': 'チェックポイント', 'lora': 'LoRA', 'text_encoder': '32B文字読み取り'};
+  bool get driveItems => ['checkpoint', 'lora', 'text_encoder'].any((k) => ((drive[k] ?? []) as List).isNotEmpty);
   String _mb(num b) => '${(b / 1048576).toStringAsFixed(b > 1073741824 ? 0 : 1)}MB';
 
   @override
@@ -112,22 +102,36 @@ class _ModelsPageState extends State<ModelsPage> {
       body: ListView(padding: const EdgeInsets.all(16), children: [
         if (loading) const LinearProgressIndicator(),
         if (error != null) ErrorBox(error!, color: Colors.orangeAccent),
-        Text('モデルパック（Pika Flex・PRISM）', style: Theme.of(context).textTheme.titleMedium),
+        Text('Googleドライブから取り込む', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 4),
-        const Text('入れたあと、生成タブの「モデル」で選びます。Colabを止めると消えるので、次の起動時にまた入れてください。', style: TextStyle(fontSize: 12, color: Colors.grey)),
-        for (final p in packs)
-          ListTile(
-            dense: true, contentPadding: EdgeInsets.zero,
-            title: Text(p['label'].toString(), style: const TextStyle(fontSize: 13)),
-            subtitle: Text(p['note'].toString(), style: const TextStyle(fontSize: 11)),
-            trailing: p['installed'] == true
-                ? const Text('入っています', style: TextStyle(fontSize: 12, color: Colors.greenAccent))
-                : FilledButton.tonal(onPressed: running ? null : () => _installPack(p['id'].toString()), child: const Text('入れる')),
-          ),
+        const Text('ドライブの「ColabVideoApp」フォルダにある「checkpoints」（本体）・「loras」・「text_encoders」（32B文字読み取り）へファイルを入れ、右上の更新ボタンを押すと、下に出ます。取り込むと、生成タブで選べます。', style: TextStyle(fontSize: 12, color: Colors.grey)),
+        if (!driveItems && !loading)
+          const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('ドライブに、取り込めるファイルがまだありません。', style: TextStyle(color: Colors.grey))),
+        for (final k in ['checkpoint', 'lora', 'text_encoder'])
+          for (final it in ((drive[k] ?? []) as List))
+            ListTile(
+              dense: true, contentPadding: EdgeInsets.zero,
+              title: Text(it['name'].toString(), style: const TextStyle(fontSize: 13)),
+              subtitle: Text('${_kindName[k]} ・ ${_mb(it['size'] as num)}', style: const TextStyle(fontSize: 11)),
+              trailing: it['imported'] == true
+                  ? const Text('取り込み済み', style: TextStyle(fontSize: 12, color: Colors.greenAccent))
+                  : FilledButton.tonal(onPressed: running ? null : () => _import(k, it['name'].toString()), child: const Text('取り込む')),
+            ),
+        if (job != null) Padding(padding: const EdgeInsets.only(top: 12), child: Card(child: Padding(padding: const EdgeInsets.all(12), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(job!['name'].toString(), style: const TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          if (job!['state'] == 'running') ...[
+            LinearProgressIndicator(value: (job!['total'] ?? 0) > 0 ? (job!['bytes'] as num) / (job!['total'] as num) : null),
+            const SizedBox(height: 4),
+            Text('${_mb(job!['bytes'])}${(job!['total'] ?? 0) > 0 ? ' / ${_mb(job!['total'])}' : ''}', style: const TextStyle(fontSize: 12)),
+          ],
+          if (job!['state'] == 'done') const Text('取り込めました', style: TextStyle(color: Colors.greenAccent)),
+          if (job!['state'] == 'error') Text(job!['error'].toString(), style: const TextStyle(color: Colors.orangeAccent)),
+        ])))),
         const Divider(height: 32),
         Text('チェックポイント（本体モデル）', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 4),
-        const Text('標準以外は、H3専用の高速化の設定と合わない場合があります。うまく動かない時は「標準」に戻してください。', style: TextStyle(fontSize: 12, color: Colors.grey)),
+        const Text('取り込んだものから選びます。標準以外は、生成タブの「生成方式」も本体に合わせてください。うまく動かない時は「標準」に戻してください。', style: TextStyle(fontSize: 12, color: Colors.grey)),
         RadioListTile<String>(
           value: '', groupValue: cur, title: const Text('標準（このアプリ推奨のH3）'),
           subtitle: defaultCkpt.isEmpty ? null : Text(defaultCkpt, style: const TextStyle(fontSize: 11)),
@@ -153,20 +157,6 @@ class _ModelsPageState extends State<ModelsPage> {
             }),
           ),
         const Divider(height: 32),
-        Text('Googleドライブから追加', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 4),
-        Text('ドライブの「ColabVideoApp」フォルダの中の「loras」「checkpoints」にファイルを入れて、右上の更新ボタンを押してください。', style: const TextStyle(fontSize: 12, color: Colors.grey)),
-        for (final k in ['checkpoint', 'lora'])
-          for (final it in ((drive[k] ?? []) as List))
-            ListTile(
-              dense: true, contentPadding: EdgeInsets.zero,
-              title: Text(it['name'].toString(), style: const TextStyle(fontSize: 13)),
-              subtitle: Text('${k == 'lora' ? 'LoRA' : 'チェックポイント'} ・ ${_mb(it['size'] as num)}', style: const TextStyle(fontSize: 11)),
-              trailing: it['imported'] == true
-                  ? const Text('取り込み済み', style: TextStyle(fontSize: 12, color: Colors.greenAccent))
-                  : FilledButton.tonal(onPressed: running ? null : () => _import(k, it['name'].toString()), child: const Text('取り込む')),
-            ),
-        const Divider(height: 32),
         Text('追加する（URLからColabへダウンロード）', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
         SegmentedButton<String>(
@@ -181,19 +171,8 @@ class _ModelsPageState extends State<ModelsPage> {
         TextField(controller: token, obscureText: true, decoration: const InputDecoration(labelText: 'トークン（必要な時だけ）', border: OutlineInputBorder())),
         const SizedBox(height: 8),
         FilledButton.icon(onPressed: running ? null : _start, icon: const Icon(Icons.cloud_download), label: const Text('ダウンロードして追加')),
-        if (job != null) Padding(padding: const EdgeInsets.only(top: 12), child: Card(child: Padding(padding: const EdgeInsets.all(12), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(job!['name'].toString(), style: const TextStyle(fontWeight: FontWeight.bold)),
-          const SizedBox(height: 6),
-          if (job!['state'] == 'running') ...[
-            LinearProgressIndicator(value: (job!['total'] ?? 0) > 0 ? (job!['bytes'] as num) / (job!['total'] as num) : null),
-            const SizedBox(height: 4),
-            Text('${_mb(job!['bytes'])}${(job!['total'] ?? 0) > 0 ? ' / ${_mb(job!['total'])}' : ''}', style: const TextStyle(fontSize: 12)),
-          ],
-          if (job!['state'] == 'done') const Text('追加できました', style: TextStyle(color: Colors.greenAccent)),
-          if (job!['state'] == 'error') Text(job!['error'].toString(), style: const TextStyle(color: Colors.orangeAccent)),
-        ])))),
         const SizedBox(height: 8),
-        const Text('Colabを止めると、追加したファイルは消えます（次回は同じURLからまた追加してください）。', style: TextStyle(fontSize: 12, color: Colors.grey)),
+        const Text('Colabを止めると、取り込んだファイルは消えます（ドライブのファイルは残るので、次回はまた「取り込む」を押してください）。', style: TextStyle(fontSize: 12, color: Colors.grey)),
       ]),
     );
   }

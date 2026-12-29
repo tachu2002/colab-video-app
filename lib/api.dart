@@ -145,12 +145,6 @@ class HelperApi {
   Future<Map<String, dynamic>> driveImport(String kind, String name) async =>
       Map<String, dynamic>.from(await _send('POST', '/drive/import', {'kind': kind, 'name': name}));
 
-  Future<List<Map<String, dynamic>>> packs() async =>
-      ((await _send('GET', '/packs'))['packs'] as List).map((e) => Map<String, dynamic>.from(e)).toList();
-
-  Future<Map<String, dynamic>> installPack(String id) async =>
-      Map<String, dynamic>.from(await _send('POST', '/packs/$id/install'));
-
   Future<Map<String, dynamic>> downloadStatus(String id) async => Map<String, dynamic>.from(await _send('GET', '/download/$id'));
 
   Future<List<String>> refmods() async {

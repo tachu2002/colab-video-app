@@ -38,7 +38,7 @@ class AppState extends ChangeNotifier {
   double? unitsBase, unitsRate; // アプリで入力した残りユニットと消費ペース
   DateTime? unitsBaseAt;
   String checkpoint = ''; // 空 = 標準のH3
-  String profile = ''; // 空=標準 / pika / prism / prism_dmad
+  String profile = ''; // 生成方式。空=標準 / pika / prism_pika / prism / prism_dmad
   bool fast = false;
   bool enc32 = false;
   late SharedPreferences _p;
