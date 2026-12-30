@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'dns.dart';
 import 'store.dart';
 import 'page_connect.dart';
 import 'page_generate.dart';
@@ -8,6 +10,7 @@ import 'page_history.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = DnsFallbackOverrides();
   final state = AppState();
   await state.init();
   runApp(App(state: state));
