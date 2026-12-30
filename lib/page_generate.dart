@@ -251,9 +251,9 @@ class _GeneratePageState extends State<GeneratePage> {
           id: 'q${DateTime.now().microsecondsSinceEpoch}_$i', mode: mode == 'idle' ? 'i2v' : mode,
           ja: mode == 'idle' ? '動く画像（${idleStyles[idleStyle]![0]}）' : ja.text.trim(),
           en: mode == 'idle' ? _idlePrompt : en.text.trim(), lines: mode == 'idle' ? '' : lines.text.trim(),
-          ratio: ratio, preset: preset, lora: lora, checkpoint: s.checkpoint, profile: s.profile,
-          enc: (s.enc32 && s.profile.isEmpty) ? '32b' : '', seconds: seconds, seed: seed, estMin: p.estMin,
-          loraStrength: loraStrength, fast: s.fast,
+          ratio: ratio, preset: preset, lora: lora, checkpoint: s.checkpoint,
+          seconds: seconds, seed: seed, estMin: p.estMin,
+          loraStrength: loraStrength,
           refmods: [for (final e in refSel.entries) {'name': e.key, 'strength': e.value}],
           imagesB64: b64, videoB64: vb64,
           lastFrame: loopEnd && (mode == 'i2v' || mode == 'idle'),
@@ -414,7 +414,7 @@ class _GeneratePageState extends State<GeneratePage> {
         value: (s.checkpoint.isEmpty || ckptOpts.contains(s.checkpoint)) ? s.checkpoint : '',
         decoration: const InputDecoration(labelText: 'チェックポイント（本体モデル）'),
         items: [
-          const DropdownMenuItem(value: '', child: Text('標準①（髪・質感・音が強い）')),
+          const DropdownMenuItem(value: '', child: Text('標準（このアプリ推奨のH3）')),
           for (final c in ckptOpts) DropdownMenuItem(value: c, child: Text(c, overflow: TextOverflow.ellipsis)),
         ],
         onChanged: (v) => setState(() => s.setCheckpoint(v ?? '')),
@@ -422,32 +422,6 @@ class _GeneratePageState extends State<GeneratePage> {
       Padding(
         padding: const EdgeInsets.only(top: 2, bottom: 4),
         child: Text(ckptOpts.isEmpty ? 'ほかの本体を使うには、下の「モデル管理」で、Googleドライブから取り込みます。' : '選べるのは、ドライブから取り込み済みのものです。', style: const TextStyle(fontSize: 11, color: Colors.grey)),
-      ),
-      DropdownButtonFormField<String>(
-        isExpanded: true,
-        value: const ['', 'pika', 'prism_pika', 'prism', 'prism_dmad'].contains(s.profile) ? s.profile : '',
-        decoration: const InputDecoration(labelText: '生成方式（本体に合わせる）'),
-        items: const [
-          DropdownMenuItem(value: '', child: Text('標準（4ステップ・標準①向け）')),
-          DropdownMenuItem(value: 'pika', child: Text('6ステップ（Pika系・仕上げ4）')),
-          DropdownMenuItem(value: 'prism_pika', child: Text('6ステップ（PRISM＋Pika系・仕上げ3）')),
-          DropdownMenuItem(value: 'prism', child: Text('8ステップ（PRISM系・euler）')),
-          DropdownMenuItem(value: 'prism_dmad', child: Text('8ステップ（DMAD系）')),
-        ],
-        onChanged: (v) => setState(() => s.setProfile(v ?? '')),
-      ),
-      if (s.profile.isNotEmpty)
-        SwitchListTile(
-          dense: true, contentPadding: EdgeInsets.zero,
-          title: const Text('高速化（Veda）'),
-          subtitle: const Text('速くなりますが、画質が少し下がる場合があります。', style: TextStyle(fontSize: 11)),
-          value: s.fast, onChanged: (v) => setState(() => s.setFast(v)),
-        ),
-      SwitchListTile(
-        dense: true, contentPadding: EdgeInsets.zero,
-        title: const Text('32B文字読み取り（標準①向け）'),
-        subtitle: const Text('標準①で画質が上がりました。生成方式が標準以外の時は、自動でオフになります。使うには、ドライブの「text_encoders」に入れて、「モデル管理」で取り込みます。', style: TextStyle(fontSize: 11)),
-        value: s.enc32, onChanged: (v) => setState(() => s.setEnc32(v)),
       ),
       OutlinedButton.icon(
         onPressed: () async { await Navigator.push(context, MaterialPageRoute(builder: (_) => ModelsPage(state: s))); _loadLoras(); },

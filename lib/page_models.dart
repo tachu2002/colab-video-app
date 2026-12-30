@@ -88,8 +88,8 @@ class _ModelsPageState extends State<ModelsPage> {
     }
   }
 
-  static const _kindName = {'checkpoint': 'チェックポイント', 'lora': 'LoRA', 'text_encoder': '32B文字読み取り'};
-  bool get driveItems => ['checkpoint', 'lora', 'text_encoder'].any((k) => ((drive[k] ?? []) as List).isNotEmpty);
+  static const _kindName = {'checkpoint': 'チェックポイント', 'lora': 'LoRA'};
+  bool get driveItems => ['checkpoint', 'lora'].any((k) => ((drive[k] ?? []) as List).isNotEmpty);
   String _mb(num b) => '${(b / 1048576).toStringAsFixed(b > 1073741824 ? 0 : 1)}MB';
 
   @override
@@ -104,10 +104,10 @@ class _ModelsPageState extends State<ModelsPage> {
         if (error != null) ErrorBox(error!, color: Colors.orangeAccent),
         Text('Googleドライブから取り込む', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 4),
-        const Text('ドライブの「ColabVideoApp」フォルダにある「checkpoints」（本体）・「loras」・「text_encoders」（32B文字読み取り）へファイルを入れ、右上の更新ボタンを押すと、下に出ます。取り込むと、生成タブで選べます。', style: TextStyle(fontSize: 12, color: Colors.grey)),
+        const Text('ドライブの「ColabVideoApp」フォルダにある「checkpoints」（本体）・「loras」へファイルを入れ、右上の更新ボタンを押すと、下に出ます。取り込むと、生成タブで選べます。', style: TextStyle(fontSize: 12, color: Colors.grey)),
         if (!driveItems && !loading)
           const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('ドライブに、取り込めるファイルがまだありません。', style: TextStyle(color: Colors.grey))),
-        for (final k in ['checkpoint', 'lora', 'text_encoder'])
+        for (final k in ['checkpoint', 'lora'])
           for (final it in ((drive[k] ?? []) as List))
             ListTile(
               dense: true, contentPadding: EdgeInsets.zero,
@@ -131,7 +131,7 @@ class _ModelsPageState extends State<ModelsPage> {
         const Divider(height: 32),
         Text('チェックポイント（本体モデル）', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 4),
-        const Text('取り込んだものから選びます。標準以外は、生成タブの「生成方式」も本体に合わせてください。うまく動かない時は「標準」に戻してください。', style: TextStyle(fontSize: 12, color: Colors.grey)),
+        const Text('取り込んだものから選びます。MiniMax H3の標準系の本体を使ってください。うまく動かない時は「標準」に戻してください。', style: TextStyle(fontSize: 12, color: Colors.grey)),
         RadioListTile<String>(
           value: '', groupValue: cur, title: const Text('標準（このアプリ推奨のH3）'),
           subtitle: defaultCkpt.isEmpty ? null : Text(defaultCkpt, style: const TextStyle(fontSize: 11)),

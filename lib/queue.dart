@@ -52,10 +52,9 @@ String reflectLines(String en, String lines) {
 // ---- 生成の予約（キュー） ----
 
 class GenJob {
-  final String id, mode, ja, lines, ratio, preset, lora, checkpoint, profile, enc;
+  final String id, mode, ja, lines, ratio, preset, lora, checkpoint;
   final int seconds, seed, estMin;
   final double loraStrength;
-  final bool fast;
   final bool lastFrame; // 終わりのコマも元の絵にそろえる（ループ向き・試験）
   final List<Map<String, dynamic>> refmods;
   final List<String> imagesB64;
@@ -71,8 +70,8 @@ class GenJob {
   GenJob({
     required this.id, required this.mode, required this.ja, required this.en, required this.lines,
     required this.ratio, required this.preset, required this.lora, required this.checkpoint,
-    required this.profile, required this.enc, required this.seconds, required this.seed,
-    required this.estMin, required this.loraStrength, required this.fast, required this.refmods,
+    required this.seconds, required this.seed,
+    required this.estMin, required this.loraStrength, required this.refmods,
     required this.imagesB64, required this.videoB64, this.lastFrame = false,
   });
 
@@ -275,7 +274,7 @@ class JobQueue extends ChangeNotifier {
       final pid = await api.generate(
         mode: j.mode, promptEn: j.en.trim(), seconds: j.seconds.toDouble(), aspect: j.ratio,
         preset: j.preset, seed: j.seed, imagesB64: j.imagesB64, lora: j.lora, loraStrength: j.loraStrength,
-        clientId: cid, checkpoint: j.checkpoint, profile: j.profile, fast: j.fast, enc: j.enc,
+        clientId: cid, checkpoint: j.checkpoint, 
         refmods: j.refmods, videoB64: j.videoB64, lastFrame: j.lastFrame,
       );
 
