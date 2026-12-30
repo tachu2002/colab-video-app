@@ -111,12 +111,13 @@ class HelperApi {
     return j['en'] as String;
   }
 
-  Future<bool> health() async {
+  /// 接続テスト。成功なら null、失敗なら理由を返す
+  Future<String?> health() async {
     try {
       final r = await http.get(Uri.parse('${s.helperUrl}/health')).timeout(const Duration(seconds: 15));
-      return r.statusCode == 200;
-    } catch (_) {
-      return false;
+      return r.statusCode == 200 ? null : 'HTTP ${r.statusCode}';
+    } catch (e) {
+      return e.toString();
     }
   }
 

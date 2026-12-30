@@ -16,6 +16,7 @@ class ConnectPage extends StatefulWidget {
 class _ConnectPageState extends State<ConnectPage> {
   Timer? _timer;
   bool? _healthy;
+  String? _healthError;
   bool _testing = false;
 
   @override
@@ -38,9 +39,9 @@ class _ConnectPageState extends State<ConnectPage> {
   Future<void> _test() async {
     final st = widget.state.status;
     if (st == null) return;
-    setState(() { _testing = true; _healthy = null; });
-    final ok = await HelperApi(st).health();
-    if (mounted) setState(() { _testing = false; _healthy = ok; });
+    setState(() { _testing = true; _healthy = null; _healthError = null; });
+    final err = await HelperApi(st).health();
+    if (mounted) setState(() { _testing = false; _healthy = err == null; _healthError = err; });
   }
 
   Future<void> _manual() async {
@@ -148,14 +149,14 @@ class _ConnectPageState extends State<ConnectPage> {
           '開いたら「ランタイム → すべてのセルを実行」を押してください（初回だけDriveの許可も必要）。1〜2分で上の表示が「接続できます」に変わります。',
           style: TextStyle(fontSize: 12, color: Colors.grey))),
       FilledButton.tonalIcon(
-        onPressed: s.busy ? null : s.refreshFromDrive,
+        onPressed: s.busy ? null : () { setState(() { _healthy = null; _healthError = null; }); s.refreshFromDrive(); },
         icon: s.busy ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.refresh),
         label: const Text('今すぐ読み直す'),
       ),
       if (s.driveError != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(s.driveError!, style: const TextStyle(color: Colors.orangeAccent))),
       const SizedBox(height: 8),
       OutlinedButton.icon(onPressed: st == null || _testing ? null : _test, icon: const Icon(Icons.wifi_tethering), label: const Text('接続テスト')),
-      if (_healthy != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_healthy! ? '応答しました' : '応答がありません。Colabが動いているか確認してください', style: TextStyle(color: _healthy! ? Colors.greenAccent : Colors.orangeAccent))),
+      if (_healthy != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_healthy! ? '応答しました' : '応答がありません。\n理由: $_healthError\n接続先: ${st?.helperUrl ?? '-'}', style: TextStyle(color: _healthy! ? Colors.greenAccent : Colors.orangeAccent))),
       const SizedBox(height: 8),
       FilledButton.tonalIcon(onPressed: _manual, icon: const Icon(Icons.content_paste), label: const Text('うまくいかない時は貼り付ける')),
       const SizedBox(height: 16),
