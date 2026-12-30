@@ -180,6 +180,10 @@ class HelperApi {
     });
     return j['prompt_id'] as String;
   }
+
+  /// 生成の進み具合。seenは受け取り済みの途中経過画像の枚数
+  Future<Map<String, dynamic>> progress(String cid, int seen) async =>
+      await _send('GET', '/progress?cid=$cid&seen=$seen');
 }
 
 class VideoRef {
@@ -191,12 +195,6 @@ class VideoRef {
 class ComfyApi {
   final String base;
   ComfyApi(this.base);
-
-  Uri wsUri(String clientId) {
-    final u = Uri.parse(base);
-    return Uri(scheme: u.scheme == 'https' ? 'wss' : 'ws', host: u.host,
-        port: u.hasPort ? u.port : null, path: '/ws', queryParameters: {'clientId': clientId});
-  }
 
   /// 完成していれば動画の場所を返す。失敗ならApiException、まだなら null
   Future<VideoRef?> result(String promptId) async {

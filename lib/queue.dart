@@ -3,8 +3,6 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
-import 'package:web_socket_channel/io.dart';
-import 'package:web_socket_channel/web_socket_channel.dart';
 import 'api.dart';
 import 'store.dart';
 
@@ -223,119 +221,77 @@ class JobQueue extends ChangeNotifier {
     final cid = 'app${DateTime.now().millisecondsSinceEpoch}${rnd.nextInt(9999)}';
     j.stage = '準備中';
     notifyListeners();
-    WebSocketChannel? ch;
-    StreamSubscription? sub;
-    Timer? retry;
-    var listening = true;
-    try {
-      // 進捗の受け口。モデルの読み込み中など無通信が続くと切れることがあるので、生存確認を送り、切れたらつなぎ直す
-      void onMessage(dynamic m) {
-          if (m is! String) {
-            // 途中経過の画像（先頭のコマ）。JPEG/PNGの印を探して取り出す
-            try {
-              final b = m is Uint8List ? m : Uint8List.fromList((m as List).cast<int>());
-              if (b.length < 16) return;
-              final t = (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
-              if (t != 1 && t != 4) return;
-              var at = -1;
-              for (var k = 4; k < b.length - 4 && k < 4096; k++) {
-                if ((b[k] == 0xFF && b[k + 1] == 0xD8 && b[k + 2] == 0xFF) ||
-                    (b[k] == 0x89 && b[k + 1] == 0x50 && b[k + 2] == 0x4E && b[k + 3] == 0x47)) { at = k; break; }
-              }
-              if (at < 0) return;
-              preview = Uint8List.fromList(b.sublist(at));
-              previewCount++;
-              previewAt = DateTime.now();
-              previewStage = j.stage;
-              notifyListeners();
-            } catch (_) {}
-            return;
-          }
-          try {
-            final x = jsonDecode(m);
-            if (x['type'] == 'progress') {
-              final d = x['data'];
-              final v = (d['value'] as num).toDouble(), mx = (d['max'] as num).toDouble();
-              final node = d['node']?.toString();
-              double np = j.pct;
-              if (node == '132') {
-                np = 5 + 30 * v / mx;
-              } else if (node == '198') {
-                np = 35 + 55 * v / mx;
-              }
-              if (np > j.pct) {
-                j.pct = np;
-                j.stage = stageOf(np);
-                notifyListeners();
-              }
-            }
-          } catch (_) {}
-      }
+    final pid = await api.generate(
+      mode: j.mode, promptEn: j.en.trim(), seconds: j.seconds.toDouble(), aspect: j.ratio,
+      preset: j.preset, seed: j.seed, imagesB64: j.imagesB64, lora: j.lora, loraStrength: j.loraStrength,
+      clientId: cid, checkpoint: j.checkpoint, 
+      refmods: j.refmods, videoB64: j.videoB64, lastFrame: j.lastFrame,
+    );
 
-      void connect() {
-        if (!listening) return;
-        void again() {
-          if (!listening) return;
-          retry?.cancel();
-          retry = Timer(const Duration(seconds: 3), connect);
-        }
-        try {
-          final c = IOWebSocketChannel.connect(comfy.wsUri(cid), pingInterval: const Duration(seconds: 20));
-          ch = c;
-          c.ready.catchError((_) {});
-          sub = c.stream.listen(onMessage, onError: (_) {}, onDone: again, cancelOnError: false);
-        } catch (_) {
-          again();
-        }
+    VideoRef? ref;
+    var failSince = DateTime.now();
+    while (ref == null && !j.cancelRequested) {
+      await Future.delayed(const Duration(seconds: 3));
+      await _readProgress(api, cid, j);
+      try {
+        ref = await comfy.result(pid);
+        failSince = DateTime.now();
+      } on ApiException {
+        rethrow; // 生成そのものの失敗
+      } catch (_) {
+        // 通信の一時的な切断は無視して待ち続ける（5分続いたらあきらめる）
+        if (DateTime.now().difference(failSince).inMinutes >= 5) rethrow;
       }
-      connect();
-
-      final pid = await api.generate(
-        mode: j.mode, promptEn: j.en.trim(), seconds: j.seconds.toDouble(), aspect: j.ratio,
-        preset: j.preset, seed: j.seed, imagesB64: j.imagesB64, lora: j.lora, loraStrength: j.loraStrength,
-        clientId: cid, checkpoint: j.checkpoint, 
-        refmods: j.refmods, videoB64: j.videoB64, lastFrame: j.lastFrame,
-      );
-
-      VideoRef? ref;
-      var failSince = DateTime.now();
-      while (ref == null && !j.cancelRequested) {
-        await Future.delayed(const Duration(seconds: 3));
-        try {
-          ref = await comfy.result(pid);
-          failSince = DateTime.now();
-        } on ApiException {
-          rethrow; // 生成そのものの失敗
-        } catch (_) {
-          // 通信の一時的な切断は無視して待ち続ける（5分続いたらあきらめる）
-          if (DateTime.now().difference(failSince).inMinutes >= 5) rethrow;
-        }
-      }
-      if (j.cancelRequested || ref == null) return;
-
-      j.pct = 95;
-      j.stage = '端末に保存中';
-      notifyListeners();
-      final id = '${DateTime.now().millisecondsSinceEpoch}';
-      String? path;
-      for (var t = 0; t < 4 && path == null; t++) {
-        try {
-          path = await app.saveVideo(id, comfy.viewUri(ref));
-        } catch (e) {
-          if (t == 3) rethrow;
-          await Future.delayed(const Duration(seconds: 3));
-        }
-      }
-      app.addHistory(HistoryItem(
-        id: id, ja: j.ja.trim(), en: j.en.trim(), mode: j.mode, ratio: j.ratio, preset: j.preset,
-        lora: j.lora, path: path!, seconds: j.seconds, seed: j.seed, createdAt: DateTime.now(),
-      ));
-    } finally {
-      listening = false;
-      retry?.cancel();
-      await sub?.cancel();
-      ch?.sink.close().catchError((_) {});
     }
+    if (j.cancelRequested || ref == null) return;
+
+    j.pct = 95;
+    j.stage = '端末に保存中';
+    notifyListeners();
+    final id = '${DateTime.now().millisecondsSinceEpoch}';
+    String? path;
+    for (var t = 0; t < 4 && path == null; t++) {
+      try {
+        path = await app.saveVideo(id, comfy.viewUri(ref));
+      } catch (e) {
+        if (t == 3) rethrow;
+        await Future.delayed(const Duration(seconds: 3));
+      }
+    }
+    app.addHistory(HistoryItem(
+      id: id, ja: j.ja.trim(), en: j.en.trim(), mode: j.mode, ratio: j.ratio, preset: j.preset,
+      lora: j.lora, path: path!, seconds: j.seconds, seed: j.seed, createdAt: DateTime.now(),
+    ));
+  }
+
+  /// Colab側で記録している進捗を読む。読めない時は理由を画面に出す
+  Future<void> _readProgress(HelperApi api, String cid, GenJob j) async {
+    try {
+      final p = await api.progress(cid, previewCount).timeout(const Duration(seconds: 10));
+      final b64 = p['preview'];
+      if (b64 is String && b64.isNotEmpty) {
+        preview = base64Decode(b64);
+        previewCount = (p['pcount'] as num).toInt();
+        previewAt = DateTime.now();
+        previewStage = j.stage;
+      }
+      final v = (p['value'] as num?)?.toDouble() ?? 0, mx = (p['max'] as num?)?.toDouble() ?? 0;
+      var np = j.pct;
+      if (mx > 0 && p['node'] == '132') np = 5 + 30 * v / mx;
+      if (mx > 0 && p['node'] == '198') np = 35 + 55 * v / mx;
+      if (np > j.pct) {
+        j.pct = np;
+        j.stage = stageOf(np);
+      } else if (j.pct <= 0) {
+        final note = p['known'] == true
+            ? '受信${p['n']}件 ${p['node']} ${p['error']}'.trim()
+            : '記録がありません';
+        j.stage = '準備中（$note）';
+      }
+    } catch (e) {
+      if (j.pct <= 0) j.stage = '準備中（進捗を読めません: $e）';
+    }
+    notifyListeners();
   }
 }
 
