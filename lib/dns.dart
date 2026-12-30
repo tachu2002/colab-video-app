@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 /// Colabの中継(trycloudflare.com)は起動のたびに新しい名前になり、スマホのDNSではしばらく引けないことがある。
-/// その時だけ、CloudflareやGoogleのDNSへ直接問い合わせて接続する（ほかの通信は通常どおり）。
+/// その時だけ、CloudflareやGoogleのDNSへ直接問い合わせ、それも駄目ならCloudflareの入口へ直接つなぐ（ほかの通信は通常どおり）。
 class DnsFallbackOverrides extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
@@ -41,7 +41,7 @@ class DnsFallbackOverrides extends HttpOverrides {
   Future<List<InternetAddress>> _resolve(String host) async {
     try {
       return await InternetAddress.lookup(host);
-    } on SocketException catch (e) {
+    } on SocketException {
       final hit = _cache[host];
       if (hit != null) return hit;
       for (final server in const ['https://1.1.1.1/dns-query', 'https://8.8.8.8/resolve']) {
@@ -61,7 +61,13 @@ class DnsFallbackOverrides extends HttpOverrides {
           c.close(force: true);
         }
       }
-      throw SocketException('名前を引けません（予備のDNSでも失敗）: $host', osError: e.osError);
+      // それでも引けない時は、Cloudflareの入口のIPへ直接つなぐ（どの中継URLも同じ入口で受ける。
+      // 接続先の名前は伝えるので、証明書の確認はそのまま行われる）。キャッシュはせず、次回はまたDNSから試す
+      final edge = <InternetAddress>[];
+      try {
+        edge.addAll((await InternetAddress.lookup('api.trycloudflare.com')).where((a) => a.type == InternetAddressType.IPv4));
+      } catch (_) {}
+      return [...edge, InternetAddress('104.16.230.132'), InternetAddress('104.16.231.132')];
     }
   }
 }
