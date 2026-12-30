@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'api.dart';
 import 'store.dart';
@@ -224,10 +225,11 @@ class JobQueue extends ChangeNotifier {
     notifyListeners();
     WebSocketChannel? ch;
     StreamSubscription? sub;
+    Timer? retry;
+    var listening = true;
     try {
-      try {
-        ch = WebSocketChannel.connect(comfy.wsUri(cid));
-        sub = ch.stream.listen((m) {
+      // 進捗の受け口。モデルの読み込み中など無通信が続くと切れることがあるので、生存確認を送り、切れたらつなぎ直す
+      void onMessage(dynamic m) {
           if (m is! String) {
             // 途中経過の画像（先頭のコマ）。JPEG/PNGの印を探して取り出す
             try {
@@ -268,8 +270,25 @@ class JobQueue extends ChangeNotifier {
               }
             }
           } catch (_) {}
-        }, onError: (_) {}, cancelOnError: false);
-      } catch (_) {}
+      }
+
+      void connect() {
+        if (!listening) return;
+        void again() {
+          if (!listening) return;
+          retry?.cancel();
+          retry = Timer(const Duration(seconds: 3), connect);
+        }
+        try {
+          final c = IOWebSocketChannel.connect(comfy.wsUri(cid), pingInterval: const Duration(seconds: 20));
+          ch = c;
+          c.ready.catchError((_) {});
+          sub = c.stream.listen(onMessage, onError: (_) {}, onDone: again, cancelOnError: false);
+        } catch (_) {
+          again();
+        }
+      }
+      connect();
 
       final pid = await api.generate(
         mode: j.mode, promptEn: j.en.trim(), seconds: j.seconds.toDouble(), aspect: j.ratio,
@@ -312,8 +331,10 @@ class JobQueue extends ChangeNotifier {
         lora: j.lora, path: path!, seconds: j.seconds, seed: j.seed, createdAt: DateTime.now(),
       ));
     } finally {
+      listening = false;
+      retry?.cancel();
       await sub?.cancel();
-      await ch?.sink.close();
+      ch?.sink.close().catchError((_) {});
     }
   }
 }
