@@ -165,20 +165,21 @@ class HelperApi {
   Future<void> deleteLora(String name) async { await _send('DELETE', '/models?kind=lora&name=${Uri.encodeQueryComponent(name)}'); }
 
   /// 生成を開始して prompt_id を返す
-  Future<String> generate({
+  Future<Map<String, dynamic>> generate({
     required String mode, required String promptEn, required double seconds,
     required String aspect, required String preset, required int seed,
     required List<String> imagesB64, required String lora,
     required double loraStrength, required String clientId, String checkpoint = '',
     List<Map<String, dynamic>> refmods = const [], String videoB64 = '', bool lastFrame = false,
+    List<Map<String, dynamic>> loras = const [],
   }) async {
     final j = await _send('POST', '/generate', {
       'mode': mode, 'prompt_en': promptEn, 'seconds': seconds, 'aspect': aspect,
       'preset': preset, 'seed': seed, 'images_b64': imagesB64, 'lora': lora,
-      'lora_strength': loraStrength, 'client_id': clientId, 'checkpoint': checkpoint, 'refmods': refmods, 'video_b64': videoB64,
+      'lora_strength': loraStrength, 'loras': loras, 'client_id': clientId, 'checkpoint': checkpoint, 'refmods': refmods, 'video_b64': videoB64,
       'last_frame': lastFrame,
     });
-    return j['prompt_id'] as String;
+    return Map<String, dynamic>.from(j);
   }
 
   /// 生成の進み具合。seenは受け取り済みの途中経過画像の枚数

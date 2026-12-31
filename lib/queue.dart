@@ -56,6 +56,9 @@ class GenJob {
   final double loraStrength;
   final bool lastFrame; // 終わりのコマも元の絵にそろえる（ループ向き・試験）
   final List<Map<String, dynamic>> refmods;
+  final List<Map<String, dynamic>> loras; // 追加のLoRA
+  String used = ''; // 実際に使った本体・LoRA
+  String check = ''; // 2段目とLoRAの確認結果
   final List<String> imagesB64;
   final String videoB64;
   String en;
@@ -72,12 +75,20 @@ class GenJob {
     required this.seconds, required this.seed,
     required this.estMin, required this.loraStrength, required this.refmods,
     required this.imagesB64, required this.videoB64, this.lastFrame = false,
+    this.loras = const [],
   });
 
   String get title {
     final t = (ja.trim().isNotEmpty ? ja.trim() : en.trim()).replaceAll(RegExp(r'\s+'), ' ');
     return t.isEmpty ? '（内容なし）' : t;
   }
+}
+
+/// ノートブックから返った「実際に使った設定」を文章にする
+String describeUsed(dynamic u) {
+  if (u is! Map) return 'ノートブックが古いため、使った設定を確認できません（追加のLoRAも使われません）';
+  final l = [for (final x in (u['loras'] as List)) '${x[0]}（${x[1]}）'].join('、');
+  return '本体: ${u['checkpoint']}\nLoRA: ${l.isEmpty ? 'なし' : l}\nステップ: 1段目${u['steps1'] ?? '固定'}・2段目${u['steps2']}';
 }
 
 class JobQueue extends ChangeNotifier {
@@ -221,12 +232,15 @@ class JobQueue extends ChangeNotifier {
     final cid = 'app${DateTime.now().millisecondsSinceEpoch}${rnd.nextInt(9999)}';
     j.stage = '準備中';
     notifyListeners();
-    final pid = await api.generate(
+    final res = await api.generate(
       mode: j.mode, promptEn: j.en.trim(), seconds: j.seconds.toDouble(), aspect: j.ratio,
       preset: j.preset, seed: j.seed, imagesB64: j.imagesB64, lora: j.lora, loraStrength: j.loraStrength,
       clientId: cid, checkpoint: j.checkpoint, 
-      refmods: j.refmods, videoB64: j.videoB64, lastFrame: j.lastFrame,
+      refmods: j.refmods, videoB64: j.videoB64, lastFrame: j.lastFrame, loras: j.loras,
     );
+    final pid = res['prompt_id'] as String;
+    j.used = describeUsed(res['used']);
+    notifyListeners();
 
     VideoRef? ref;
     var failSince = DateTime.now();
@@ -244,6 +258,7 @@ class JobQueue extends ChangeNotifier {
       }
     }
     if (j.cancelRequested || ref == null) return;
+    await _readProgress(api, cid, j); // 最後の確認結果を受け取る
 
     j.pct = 95;
     j.stage = '端末に保存中';
@@ -276,6 +291,11 @@ class JobQueue extends ChangeNotifier {
         previewStage = j.stage;
       }
       final v = (p['value'] as num?)?.toDouble() ?? 0, mx = (p['max'] as num?)?.toDouble() ?? 0;
+      if (p['known'] == true) {
+        final missed = (p['lora_missed'] as num?)?.toInt() ?? 0;
+        j.check = '2段目（高画質化）: ${p['stage2'] == true ? '実行' : 'まだ'}'
+            '${j.used.contains('LoRA: なし') ? '' : missed > 0 ? '／LoRAの読み込めない項目: $missed件（多いと効いていません）' : '／LoRAの読み込みエラー: なし'}';
+      }
       var np = j.pct;
       if (mx > 0 && p['node'] == '132') np = 5 + 30 * v / mx;
       if (mx > 0 && p['node'] == '198') np = 35 + 55 * v / mx;
@@ -330,6 +350,7 @@ class QueuePanel extends StatelessWidget {
         Text('生成中　${j.pct.floor()}%　${j.stage}', style: const TextStyle(fontWeight: FontWeight.bold)),
         Text(j.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
         Text(info, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+        if (j.used.isNotEmpty) Text('${j.used}\n${j.check}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
         const SizedBox(height: 6),
         LinearProgressIndicator(value: j.pct <= 0 ? null : j.pct / 100, minHeight: 10),
         const SizedBox(height: 4),
@@ -364,6 +385,7 @@ class QueuePanel extends StatelessWidget {
       Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text('$label　${j.title}', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
         Text(info, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+        if (j.used.isNotEmpty) Text('${j.used}\n${j.check}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
         if (j.state == 'fail' && j.error != null) SelectableText(j.error!, style: const TextStyle(fontSize: 11, color: Colors.redAccent)),
       ])),
       if (j.state == 'wait') IconButton(visualDensity: VisualDensity.compact, onPressed: () => q.remove(j), icon: const Icon(Icons.close, size: 18)),

@@ -42,6 +42,7 @@ class _GeneratePageState extends State<GeneratePage> {
   int count = 1;
   String lora = '';
   double loraStrength = 0.8;
+  final List<Map<String, dynamic>> moreLoras = []; // 2本目以降
   List<String> loraOpts = [];
   List<String> ckptOpts = [];   // ドライブから取り込み済みのチェックポイント
   String ckptDefault = '';
@@ -254,6 +255,7 @@ class _GeneratePageState extends State<GeneratePage> {
           ratio: ratio, preset: preset, lora: lora, checkpoint: s.checkpoint,
           seconds: seconds, seed: seed, estMin: p.estMin,
           loraStrength: loraStrength,
+          loras: [for (final m in moreLoras) if ((m['name'] as String).isNotEmpty && loraOpts.contains(m['name'])) Map<String, dynamic>.from(m)],
           refmods: [for (final e in refSel.entries) {'name': e.key, 'strength': e.value}],
           imagesB64: b64, videoB64: vb64,
           lastFrame: loopEnd && (mode == 'i2v' || mode == 'idle'),
@@ -436,6 +438,22 @@ class _GeneratePageState extends State<GeneratePage> {
           onChanged: (v) => setState(() => lora = v ?? ''),
         ),
         if (lora.isNotEmpty) Slider(value: loraStrength, min: 0.1, max: 1.5, divisions: 14, label: loraStrength.toStringAsFixed(1), onChanged: (v) => setState(() => loraStrength = v)),
+        for (var i = 0; i < moreLoras.length; i++) ...[
+          Row(children: [
+            Expanded(child: DropdownButtonFormField<String>(
+              key: ObjectKey(moreLoras[i]),
+              isExpanded: true,
+              value: loraOpts.contains(moreLoras[i]['name']) ? moreLoras[i]['name'] as String : '',
+              decoration: InputDecoration(labelText: 'LoRA ${i + 2}'),
+              items: [const DropdownMenuItem(value: '', child: Text('なし')), ...loraOpts.map((e) => DropdownMenuItem(value: e, child: Text(e, overflow: TextOverflow.ellipsis)))],
+              onChanged: (v) => setState(() => moreLoras[i]['name'] = v ?? ''),
+            )),
+            IconButton(onPressed: () => setState(() => moreLoras.removeAt(i)), icon: const Icon(Icons.close)),
+          ]),
+          Slider(value: moreLoras[i]['strength'] as double, min: 0.1, max: 1.5, divisions: 14, label: (moreLoras[i]['strength'] as double).toStringAsFixed(1), onChanged: (v) => setState(() => moreLoras[i]['strength'] = v)),
+        ],
+        if (moreLoras.length < 3)
+          TextButton.icon(onPressed: () => setState(() => moreLoras.add({'name': '', 'strength': 0.8})), icon: const Icon(Icons.add), label: const Text('LoRAを追加（全部で4本まで）')),
       ],
       const SizedBox(height: 12),
       if (error != null) ErrorBox(error!, color: Colors.redAccent),
